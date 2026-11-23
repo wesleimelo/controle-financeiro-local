@@ -7,10 +7,10 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const SCHEMA = 2;
+  const SCHEMA = 3;
   const APP_ID = 'financas-pessoais';
   const METHODS = ['Pix', 'Dinheiro', 'Débito', 'Boleto', 'Outro'];
-  const ALL_METHODS = METHODS.concat(['Transferência']);
+  const ALL_METHODS = METHODS.concat(['Transferência', 'Crédito']);
   const MAX_AMOUNT = 99999999999; // R$ 999.999.999,99
   const LOG_LIMIT = 500;
 
@@ -126,6 +126,8 @@
       categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
       movements: [],
       recurring: [],
+      cards: [],
+      debts: [],
       log: [],
       settings: { onboarded: false, lastBackupAt: null, lastAccountId: null, lastMethod: null },
     };
@@ -142,7 +144,7 @@
     if (state.log.length > LOG_LIMIT) state.log.splice(0, state.log.length - LOG_LIMIT);
   }
 
-  const TYPE_LABEL = { in: 'Entrada', out: 'Saída', transfer: 'Transferência' };
+  const TYPE_LABEL = { in: 'Entrada', out: 'Saída', transfer: 'Transferência', card: 'Cartão' };
   const describe = (m) => `${TYPE_LABEL[m.type]} · ${m.desc} · ${formatMoney(m.amount)} (${m.date.split('-').reverse().join('/')})`;
 
   // ---------- movimentações ----------
@@ -212,10 +214,11 @@
   function updateMovement(state, id, input, now = nowISO()) {
     const m = getMovement(state, id);
     if (!m || m.deletedAt) throw new FinError('Lançamento não encontrado.');
+    if (m.type === 'card' || m.cardPayment) throw new FinError('Esse lançamento é controlado pelo cartão. Abra a fatura para mexer nele.');
     const before = snapshot(m);
     const f = cleanMovementInput(state, input, { existing: m });
     Object.assign(m, f, { updatedAt: now });
-    if (m.ruleId) m.custom = true;
+    if (m.ruleId || m.debtId) m.custom = true; // ajustada à mão: edição da regra/dívida não sobrescreve
     pushLog(state, now, 'update', m.id, 'Editou: ' + describe(m), { before: describe({ ...before, id }) });
     return { movement: m, before };
   }
@@ -225,6 +228,7 @@
     if (!m) throw new FinError('Lançamento não encontrado.');
     Object.assign(m, snap, { updatedAt: now });
     pushLog(state, now, 'update', m.id, `${label}: ${describe(m)}`);
+    if (m.cardPayment) syncInvoices(state, todayStr(), now);
     return m;
   }
 
@@ -233,6 +237,7 @@
     if (!m || m.deletedAt) throw new FinError('Lançamento não encontrado.');
     m.deletedAt = now;
     pushLog(state, now, 'delete', m.id, 'Excluiu: ' + describe(m));
+    if (m.cardPayment) syncInvoices(state, todayStr(), now);
     return m;
   }
   function restoreMovement(state, id, now = nowISO()) {
@@ -240,6 +245,7 @@
     if (!m || !m.deletedAt) throw new FinError('Lançamento não encontrado.');
     m.deletedAt = null; m.updatedAt = now;
     pushLog(state, now, 'restore', m.id, 'Restaurou: ' + describe(m));
+    if (m.cardPayment) syncInvoices(state, todayStr(), now);
     return m;
   }
 
@@ -262,6 +268,7 @@
     if (d !== m.date) m.dueDate = m.dueDate || m.date;
     m.date = d; m.accountId = accId; m.status = 'done'; m.updatedAt = now;
     pushLog(state, now, 'done', m.id, (m.type === 'in' ? 'Recebeu: ' : 'Pagou: ') + describe(m));
+    if (m.cardPayment) syncInvoices(state, todayStr(), now);
     return { movement: m, before };
   }
 
@@ -288,13 +295,16 @@
   function monthSummary(state, ym, today = todayStr()) {
     const end = lastDayOfMonth(ym);
     let received = 0, spent = 0, toReceive = 0, toPay = 0, pendingOutCount = 0, paidOutCount = 0;
-    let obligations = 0, expectedIn = 0, overdueOut = 0, overdueOutCount = 0;
+    let obligations = 0, expectedIn = 0, overdueOut = 0, overdueOutCount = 0, cardSpent = 0;
     for (const m of live(state)) {
       if (m.type === 'transfer') continue;
       const inMonth = ymOf(m.date) === ym;
+      // compra no cartão: é gasto na data da compra, mas não tira dinheiro da conta (só a fatura tira)
+      if (m.type === 'card') { if (inMonth) { spent += m.amount; cardSpent += m.amount; } continue; }
       if (m.status === 'done') {
         if (!inMonth) continue;
-        if (m.type === 'in') received += m.amount; else { spent += m.amount; paidOutCount++; }
+        if (m.type === 'in') received += m.amount;
+        else if (!m.cardPayment) { spent += m.amount; paidOutCount++; } // pagar a fatura não é gasto novo
       } else {
         if (inMonth) { if (m.type === 'in') toReceive += m.amount; else { toPay += m.amount; pendingOutCount++; } }
         if (m.date <= end) { if (m.type === 'in') expectedIn += m.amount; else obligations += m.amount; }
@@ -303,7 +313,7 @@
     }
     const balance = totalBalance(state);
     return {
-      ym, received, spent, net: received - spent, toReceive, toPay, pendingOutCount, paidOutCount,
+      ym, received, spent, cardSpent, net: received - spent, toReceive, toPay, pendingOutCount, paidOutCount,
       balance, obligations, canSpend: balance - obligations, projected: balance + expectedIn - obligations,
       overdueOut, overdueOutCount,
     };
@@ -313,7 +323,9 @@
     const map = new Map();
     let total = 0;
     for (const m of live(state)) {
-      if (m.type !== type || m.status !== 'done' || ymOf(m.date) !== ym) continue;
+      if (m.status !== 'done' || ymOf(m.date) !== ym) continue;
+      const match = type === 'in' ? m.type === 'in' : (m.type === 'out' && !m.cardPayment) || m.type === 'card';
+      if (!match) continue;
       map.set(m.categoryId, (map.get(m.categoryId) || 0) + m.amount);
       total += m.amount;
     }
@@ -328,9 +340,9 @@
     for (let i = n - 1; i >= 0; i--) rows.push({ ym: addMonthsYM(endYm, -i), in: 0, out: 0 });
     const idx = new Map(rows.map((r) => [r.ym, r]));
     for (const m of live(state)) {
-      if (m.type === 'transfer' || m.status !== 'done') continue;
+      if (m.type === 'transfer' || m.status !== 'done' || m.cardPayment) continue;
       const r = idx.get(ymOf(m.date));
-      if (r) r[m.type] += m.amount;
+      if (r) r[m.type === 'in' ? 'in' : 'out'] += m.amount;
     }
     return rows;
   }
@@ -470,22 +482,23 @@
     return t;
   }
 
-  // Visão do planejamento de um mês: previsto x realizado, separado por tipo de despesa.
+  // Visão do planejamento de um mês (fluxo de caixa): previsto x realizado, por tipo de despesa.
   function planMonth(state, ym, today = todayStr()) {
     const start = ym + '-01';
+    const g = () => ({ paid: 0, pending: 0 });
     const r = {
       ym, inReceived: 0, inPending: 0, outPaid: 0, outPending: 0, paidCount: 0, pendingCount: 0, carriedOut: 0, carriedIn: 0,
-      fixed: { paid: 0, pending: 0 }, series: { paid: 0, pending: 0 }, other: { paid: 0, pending: 0 }, planned: [], done: [],
+      fixed: g(), series: g(), debts: g(), card: g(), other: g(), planned: [], done: [],
     };
     for (const m of live(state)) {
-      if (m.type === 'transfer') continue;
+      if (m.type === 'transfer' || m.type === 'card') continue; // compra no cartão só entra pelo pagamento da fatura
       const planned = m.status === 'planned';
       if (planned && m.date < start) { if (m.type === 'out') r.carriedOut += m.amount; else r.carriedIn += m.amount; continue; }
       if (ymOf(m.date) !== ym) continue;
       (planned ? r.planned : r.done).push(m);
       if (m.type === 'in') { if (planned) r.inPending += m.amount; else r.inReceived += m.amount; continue; }
-      const g = m.ruleId ? r.fixed : m.seriesId ? r.series : r.other;
-      if (planned) { g.pending += m.amount; r.outPending += m.amount; r.pendingCount++; } else { g.paid += m.amount; r.outPaid += m.amount; r.paidCount++; }
+      const grp = m.cardPayment ? r.card : m.debtId ? r.debts : m.ruleId ? r.fixed : m.seriesId ? r.series : r.other;
+      if (planned) { grp.pending += m.amount; r.outPending += m.amount; r.pendingCount++; } else { grp.paid += m.amount; r.outPaid += m.amount; r.paidCount++; }
     }
     r.inExpected = r.inReceived + r.inPending;
     r.outTotal = r.outPaid + r.outPending;
@@ -497,6 +510,299 @@
     return r;
   }
 
+  // ---------- cartões de crédito ----------
+  const getCard = (state, id) => state.cards.find((c) => c.id === id);
+  const activeCards = (state) => state.cards.filter((c) => !c.archived);
+  const dayOk = (n) => Number.isInteger(n) && n >= 1 && n <= 31;
+
+  function cleanCard(state, input, ex) {
+    const name = String(input.name || '').trim().slice(0, 30);
+    if (!name) throw new FinError('Dê um nome para o cartão.');
+    if (state.cards.some((c) => c.id !== (ex && ex.id) && !c.archived && norm(c.name) === norm(name))) throw new FinError('Já existe um cartão com esse nome.');
+    const limit = input.limit;
+    if (!Number.isInteger(limit) || limit <= 0 || limit > MAX_AMOUNT) throw new FinError('Informe o limite do cartão.');
+    if (!dayOk(input.closingDay)) throw new FinError('O dia de fechamento deve ser de 1 a 31.');
+    if (!dayOk(input.dueDay)) throw new FinError('O dia de vencimento deve ser de 1 a 31.');
+    const acc = getAccount(state, input.accountId);
+    if (!acc || (acc.archived && !(ex && ex.accountId === acc.id))) throw new FinError('Escolha a conta de onde a fatura é paga.');
+    return { name, limit, closingDay: input.closingDay, dueDay: input.dueDay, accountId: acc.id };
+  }
+
+  // Fatura identificada pelo mês de FECHAMENTO. Compra depois do fechamento cai na fatura seguinte.
+  function invoiceByKey(card, key) {
+    const closingDate = dateInMonth(key, card.closingDay);
+    const dueYm = card.dueDay > card.closingDay ? key : addMonthsYM(key, 1);
+    return { key, closingDate, dueDate: dateInMonth(dueYm, card.dueDay) };
+  }
+  function invoiceInfo(card, date) {
+    const ym = ymOf(date);
+    const closeDay = Math.min(card.closingDay, Number(lastDayOfMonth(ym).slice(8, 10)));
+    return invoiceByKey(card, Number(date.slice(8, 10)) <= closeDay ? ym : addMonthsYM(ym, 1));
+  }
+
+  function cardInvoices(state, cardId, today = todayStr()) {
+    const card = getCard(state, cardId);
+    if (!card) return [];
+    const map = new Map();
+    const get = (key) => {
+      let v = map.get(key);
+      if (!v) { v = { ...invoiceByKey(card, key), charges: [], payments: [], total: 0, paid: 0 }; map.set(key, v); }
+      return v;
+    };
+    for (const m of live(state)) {
+      if (m.cardId !== cardId) continue;
+      if (m.type === 'card') { const inv = get(invoiceInfo(card, m.date).key); inv.charges.push(m); inv.total += m.amount; }
+      else if (m.cardPayment && m.invoiceYm) { const inv = get(m.invoiceYm); inv.payments.push(m); if (m.status === 'done') inv.paid += m.amount; }
+    }
+    return [...map.values()].map((inv) => {
+      inv.charges.sort((a, b) => a.date.localeCompare(b.date));
+      inv.outstanding = Math.max(0, inv.total - inv.paid);
+      inv.status = inv.outstanding === 0 ? 'paid' : today <= inv.closingDate ? 'open' : today > inv.dueDate ? 'overdue' : 'closed';
+      return inv;
+    }).sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  function cardSummary(state, cardId, today = todayStr()) {
+    const card = getCard(state, cardId);
+    if (!card) throw new FinError('Cartão não encontrado.');
+    const invoices = cardInvoices(state, cardId, today);
+    const used = invoices.reduce((t, i) => t + i.outstanding, 0);
+    const curKey = invoiceInfo(card, today).key;
+    const current = invoices.find((i) => i.key === curKey) || { ...invoiceByKey(card, curKey), charges: [], payments: [], total: 0, paid: 0, outstanding: 0, status: 'open' };
+    const next = invoices.filter((i) => i.outstanding > 0).sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0] || null;
+    return { card, invoices, used, available: card.limit - used, usedPct: card.limit ? Math.min(1, Math.max(0, used / card.limit)) : 0, current, next };
+  }
+
+  // Mantém UMA conta "Fatura <cartão>" prevista por fatura com valor a pagar, sempre igual ao que falta.
+  // É assim que a fatura entra em Pendentes/Planejar sem a compra ser contada duas vezes.
+  function syncInvoices(state, today = todayStr(), now = nowISO()) {
+    let changes = 0;
+    for (const card of state.cards) {
+      let acc = getAccount(state, card.accountId);
+      if (!acc || acc.archived) acc = activeAccounts(state)[0];
+      for (const inv of cardInvoices(state, card.id, today)) {
+        const planned = inv.payments.filter((p) => p.status === 'planned').sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+        if (inv.outstanding > 0 && acc) {
+          if (!planned.length) {
+            state.movements.push({
+              id: uid('m_'), type: 'out', desc: 'Fatura ' + card.name, amount: inv.outstanding, date: inv.dueDate, accountId: acc.id, toAccountId: null,
+              categoryId: 'cat-outros', method: 'Outro', status: 'planned', note: '', dueDate: null, seriesId: null,
+              cardPayment: true, cardId: card.id, invoiceYm: inv.key, createdAt: now, updatedAt: now, deletedAt: null,
+            });
+            changes++;
+          } else {
+            const keep = planned[0];
+            if (keep.amount !== inv.outstanding || keep.date !== inv.dueDate || keep.desc !== 'Fatura ' + card.name) {
+              keep.amount = inv.outstanding; keep.date = inv.dueDate; keep.desc = 'Fatura ' + card.name; keep.updatedAt = now; changes++;
+            }
+            if (planned.length > 1) {
+              const extra = new Set(planned.slice(1).map((p) => p.id));
+              state.movements = state.movements.filter((m) => !extra.has(m.id)); changes++;
+            }
+          }
+        } else if (planned.length) {
+          const ids = new Set(planned.map((p) => p.id));
+          state.movements = state.movements.filter((m) => !ids.has(m.id)); changes++;
+        }
+      }
+    }
+    return changes;
+  }
+
+  function addCard(state, input, now = nowISO()) {
+    const f = cleanCard(state, input, null);
+    const c = { id: uid('cd_'), ...f, archived: false, createdAt: now };
+    state.cards.push(c);
+    pushLog(state, now, 'card', c.id, `Criou cartão: ${c.name} (limite ${formatMoney(c.limit)}, fecha dia ${c.closingDay}, vence dia ${c.dueDay})`);
+    return c;
+  }
+  function updateCard(state, id, input, now = nowISO()) {
+    const c = getCard(state, id);
+    if (!c) throw new FinError('Cartão não encontrado.');
+    Object.assign(c, cleanCard(state, input, c));
+    pushLog(state, now, 'card', c.id, `Editou cartão: ${c.name}`);
+    syncInvoices(state, todayStr(), now);
+    return c;
+  }
+  function setCardArchived(state, id, archived, now = nowISO()) {
+    const c = getCard(state, id);
+    if (!c) throw new FinError('Cartão não encontrado.');
+    if (archived && cardSummary(state, id).used > 0) throw new FinError('Esse cartão ainda tem fatura em aberto. Pague antes de arquivar.');
+    c.archived = !!archived;
+    pushLog(state, now, 'card', c.id, `${archived ? 'Arquivou' : 'Reativou'} cartão: ${c.name}`);
+    return c;
+  }
+  function deleteCard(state, id, now = nowISO()) {
+    const c = getCard(state, id);
+    if (!c) throw new FinError('Cartão não encontrado.');
+    if (live(state).some((m) => m.cardId === id && (m.type === 'card' || (m.cardPayment && m.status === 'done')))) throw new FinError('Esse cartão tem compras ou pagamentos no histórico. Arquive em vez de excluir.');
+    state.movements = state.movements.filter((m) => m.cardId !== id);
+    state.cards = state.cards.filter((x) => x.id !== id);
+    pushLog(state, now, 'card', id, `Excluiu cartão: ${c.name}`);
+  }
+
+  // divide o total em parcelas; os centavos que sobram vão para a primeira
+  function splitAmount(total, n) {
+    const base = Math.floor(total / n), rest = total - base * n;
+    return Array.from({ length: n }, (_, i) => base + (i === 0 ? rest : 0));
+  }
+
+  function addCardPurchase(state, input, now = nowISO()) {
+    const card = getCard(state, input.cardId);
+    if (!card || card.archived) throw new FinError('Escolha um cartão válido.');
+    const total = input.amount;
+    if (!Number.isInteger(total) || total <= 0) throw new FinError('Informe um valor maior que zero.');
+    if (total > MAX_AMOUNT) throw new FinError('Esse valor é alto demais. Confira se digitou certo.');
+    const n = input.installments == null ? 1 : input.installments;
+    if (!Number.isInteger(n) || n < 1 || n > 48) throw new FinError('O número de parcelas deve ser de 1 a 48.');
+    if (!isValidDate(input.date)) throw new FinError('Data inválida.');
+    const categoryId = getCategory(state, input.categoryId) ? input.categoryId : 'cat-outros';
+    const base = String(input.desc || '').trim().slice(0, 70) || getCategory(state, categoryId).name;
+    const note = String(input.note || '').trim().slice(0, 300);
+    const purchaseId = uid('p_');
+    const list = splitAmount(total, n).map((amount, i) => ({
+      id: uid('m_'), type: 'card', desc: n > 1 ? `${base} (${i + 1}/${n})` : base, baseDesc: base, amount, date: addMonthsToDate(input.date, i),
+      accountId: null, toAccountId: null, categoryId, method: 'Crédito', status: 'done', note, dueDate: null, seriesId: null,
+      cardId: card.id, purchaseId, instNo: i + 1, instTotal: n, createdAt: now, updatedAt: now, deletedAt: null,
+    }));
+    state.movements.push(...list);
+    pushLog(state, now, 'card', purchaseId, `Compra no cartão ${card.name}: ${base} · ${formatMoney(total)}${n > 1 ? ` em ${n}x` : ''}`);
+    syncInvoices(state, todayStr(), now);
+    return list;
+  }
+
+  const purchaseMovements = (state, purchaseId) => state.movements.filter((m) => m.type === 'card' && m.purchaseId === purchaseId).sort((a, b) => a.instNo - b.instNo);
+
+  function updatePurchase(state, purchaseId, { desc, categoryId, note }, now = nowISO()) {
+    const list = purchaseMovements(state, purchaseId).filter((m) => !m.deletedAt);
+    if (!list.length) throw new FinError('Compra não encontrada.');
+    const cat = getCategory(state, categoryId) ? categoryId : list[0].categoryId;
+    const base = String(desc || '').trim().slice(0, 70) || list[0].baseDesc;
+    for (const m of list) {
+      m.baseDesc = base; m.desc = m.instTotal > 1 ? `${base} (${m.instNo}/${m.instTotal})` : base;
+      m.categoryId = cat; m.note = String(note || '').trim().slice(0, 300); m.updatedAt = now;
+    }
+    pushLog(state, now, 'card', purchaseId, `Editou compra no cartão: ${base}`);
+    return list;
+  }
+  function deletePurchase(state, purchaseId, now = nowISO()) {
+    const list = purchaseMovements(state, purchaseId).filter((m) => !m.deletedAt);
+    if (!list.length) throw new FinError('Compra não encontrada.');
+    for (const m of list) m.deletedAt = now;
+    pushLog(state, now, 'delete', purchaseId, `Excluiu compra no cartão: ${list[0].baseDesc} · ${formatMoney(list.reduce((t, m) => t + m.amount, 0))}`);
+    syncInvoices(state, todayStr(), now);
+    return list;
+  }
+  function restorePurchase(state, purchaseId, now = nowISO()) {
+    const list = purchaseMovements(state, purchaseId).filter((m) => m.deletedAt);
+    for (const m of list) { m.deletedAt = null; m.updatedAt = now; }
+    if (list.length) pushLog(state, now, 'restore', purchaseId, `Restaurou compra no cartão: ${list[0].baseDesc}`);
+    syncInvoices(state, todayStr(), now);
+    return list;
+  }
+
+  // ---------- dívidas e parcelas ----------
+  const getDebt = (state, id) => state.debts.find((d) => d.id === id);
+  const debtMoves = (state, id) => live(state).filter((m) => m.debtId === id);
+  const debtLabel = (d, no) => `${d.name} (${no}/${d.total})`;
+
+  function cleanDebt(state, input, ex) {
+    const name = String(input.name || '').trim().slice(0, 40);
+    if (!name) throw new FinError('Dê um nome para a dívida.');
+    const installment = input.installment;
+    if (!Number.isInteger(installment) || installment <= 0) throw new FinError('Informe o valor da parcela.');
+    if (installment > MAX_AMOUNT) throw new FinError('Esse valor é alto demais. Confira se digitou certo.');
+    const total = input.total;
+    if (!Number.isInteger(total) || total < 1 || total > 120) throw new FinError('A quantidade de parcelas deve ser de 1 a 120.');
+    const paidBefore = ex ? ex.paidBefore : (input.paidBefore == null ? 0 : input.paidBefore);
+    if (!Number.isInteger(paidBefore) || paidBefore < 0) throw new FinError('Parcelas já pagas inválidas.');
+    if (!ex && paidBefore >= total) throw new FinError('Se todas as parcelas já foram pagas, não há o que controlar.');
+    const firstDue = ex ? ex.firstDue : input.firstDue;
+    if (!isValidDate(firstDue)) throw new FinError('Informe a data do próximo vencimento.');
+    const acc = getAccount(state, input.accountId);
+    if (!acc || (acc.archived && !(ex && ex.accountId === acc.id))) throw new FinError('Escolha uma conta válida.');
+    const categoryId = getCategory(state, input.categoryId) ? input.categoryId : 'cat-dividas';
+    const method = METHODS.includes(input.method) ? input.method : 'Pix';
+    return { name, creditor: String(input.creditor || '').trim().slice(0, 40), installment, total, paidBefore, firstDue, accountId: acc.id, categoryId, method };
+  }
+
+  function debtMovement(d, no, date, now) {
+    return {
+      id: uid('m_'), type: 'out', desc: debtLabel(d, no), amount: d.installment, date, accountId: d.accountId, toAccountId: null, categoryId: d.categoryId,
+      method: d.method, status: 'planned', note: '', dueDate: null, seriesId: null, debtId: d.id, debtNo: no, createdAt: now, updatedAt: now, deletedAt: null,
+    };
+  }
+
+  // Cria já TODAS as parcelas que faltam (uma por mês), para comprometer os meses certos.
+  function addDebt(state, input, now = nowISO()) {
+    const f = cleanDebt(state, input, null);
+    const d = { id: uid('d_'), ...f, createdAt: now, updatedAt: now };
+    state.debts.push(d);
+    for (let i = 0; i < d.total - d.paidBefore; i++) state.movements.push(debtMovement(d, d.paidBefore + i + 1, addMonthsToDate(d.firstDue, i), now));
+    pushLog(state, now, 'debt', d.id, `Criou dívida: ${d.name}${d.creditor ? ' (' + d.creditor + ')' : ''} · ${d.total - d.paidBefore} parcelas de ${formatMoney(d.installment)}`);
+    return d;
+  }
+
+  function debtStats(state, debtId) {
+    const d = getDebt(state, debtId);
+    if (!d) throw new FinError('Dívida não encontrada.');
+    const mv = debtMoves(state, debtId);
+    const done = mv.filter((m) => m.status === 'done'), planned = mv.filter((m) => m.status === 'planned').sort((a, b) => a.date.localeCompare(b.date));
+    const paidAmount = d.paidBefore * d.installment + done.reduce((t, m) => t + m.amount, 0);
+    const remainingAmount = planned.reduce((t, m) => t + m.amount, 0);
+    const paidCount = d.paidBefore + done.length;
+    return {
+      debt: d, paidCount, total: d.total, remainingCount: planned.length, paidAmount, remainingAmount, totalAmount: paidAmount + remainingAmount,
+      progress: d.total ? Math.min(1, paidCount / d.total) : 0, next: planned[0] || null, endDate: planned.length ? planned[planned.length - 1].date : null,
+      planned, done: done.sort((a, b) => b.date.localeCompare(a.date)), finished: planned.length === 0,
+    };
+  }
+
+  function updateDebt(state, id, input, now = nowISO()) {
+    const d = getDebt(state, id);
+    if (!d) throw new FinError('Dívida não encontrada.');
+    const f = cleanDebt(state, input, d);
+    const mv = debtMoves(state, id);
+    const done = mv.filter((m) => m.status === 'done');
+    if (f.total < d.paidBefore + done.length) throw new FinError(`Já foram pagas ${d.paidBefore + done.length} parcelas. O total não pode ser menor que isso.`);
+    Object.assign(d, f, { updatedAt: now });
+    let planned = mv.filter((m) => m.status === 'planned').sort((a, b) => a.date.localeCompare(b.date));
+    const want = d.total - d.paidBefore - done.length;
+    if (planned.length > want) {
+      const drop = new Set(planned.slice(want).map((m) => m.id));
+      state.movements = state.movements.filter((m) => !drop.has(m.id));
+      planned = planned.slice(0, want);
+    }
+    for (const m of planned) {
+      m.desc = debtLabel(d, m.debtNo); m.updatedAt = now;
+      if (m.custom) continue; // parcela ajustada à mão não é sobrescrita
+      Object.assign(m, { amount: d.installment, accountId: d.accountId, categoryId: d.categoryId, method: d.method });
+    }
+    if (planned.length < want) {
+      const all = debtMoves(state, id);
+      const lastDate = all.map((m) => m.date).sort().pop() || d.firstDue;
+      let no = Math.max(d.paidBefore, ...all.map((m) => m.debtNo || 0));
+      for (let k = 1; k <= want - planned.length; k++) { no++; state.movements.push(debtMovement(d, no, addMonthsToDate(lastDate, k), now)); }
+    }
+    pushLog(state, now, 'debt', d.id, `Editou dívida: ${d.name} · ${d.total} parcelas de ${formatMoney(d.installment)}`);
+    return d;
+  }
+
+  function deleteDebt(state, id, now = nowISO()) {
+    const d = getDebt(state, id);
+    if (!d) throw new FinError('Dívida não encontrada.');
+    state.movements = state.movements.filter((m) => !(m.debtId === id && m.status === 'planned' && !m.deletedAt));
+    state.debts = state.debts.filter((x) => x.id !== id);
+    pushLog(state, now, 'debt', id, `Excluiu dívida: ${d.name} (o que já foi pago continua no histórico)`);
+  }
+
+  // quanto já está comprometido com parcelas futuras (dívidas + faturas ainda não pagas)
+  function committedInstallments(state, today = todayStr()) {
+    const debts = live(state).filter((m) => m.debtId && m.status === 'planned').reduce((t, m) => t + m.amount, 0);
+    const card = state.cards.reduce((t, c) => t + cardSummary(state, c.id, today).used, 0);
+    return { debts, card, total: debts + card };
+  }
+
   // ---------- busca, filtros e sugestões ----------
   function sortMovements(list) {
     return list.sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
@@ -506,6 +812,7 @@
     const q = norm(f.q || '');
     const cats = new Map(state.categories.map((c) => [c.id, c.name]));
     const accs = new Map(state.accounts.map((a) => [a.id, a.name]));
+    const cds = new Map((state.cards || []).map((c) => [c.id, c.name]));
     return sortMovements(live(state).filter((m) => {
       if (f.type && m.type !== f.type) return false;
       if (f.categoryId && m.categoryId !== f.categoryId) return false;
@@ -515,7 +822,7 @@
       if (f.from && m.date < f.from) return false;
       if (f.to && m.date > f.to) return false;
       if (q) {
-        const hay = norm([m.desc, m.note, cats.get(m.categoryId), accs.get(m.accountId), m.method, plainMoney(m.amount)].join(' '));
+        const hay = norm([m.desc, m.note, cats.get(m.categoryId), accs.get(m.accountId), cds.get(m.cardId), m.method, plainMoney(m.amount)].join(' '));
         if (!q.split(' ').every((w) => hay.includes(w))) return false;
       }
       return true;
@@ -536,18 +843,26 @@
     [['freela', 'freelance', 'extra', 'servico', 'bico'], 'cat-extras'],
   ];
 
+  // pool de histórico para sugerir descrição/categoria (compra no cartão conta como saída; fatura e parcela de dívida ficam de fora)
+  const poolFor = (state, type) => {
+    const t = type === 'card' ? 'out' : type;
+    return sortMovements(live(state).filter((m) => !m.cardPayment && !m.debtId && (t === 'out' ? m.type === 'out' || m.type === 'card' : m.type === t)));
+  };
+
   function suggestCategory(state, desc, type = 'out') {
+    const t = type === 'card' ? 'out' : type;
     const d = norm(desc);
     if (d.length < 2) return null;
-    const pool = sortMovements(live(state).filter((m) => m.type === type));
-    const exact = pool.find((m) => norm(m.desc) === d);
+    const base = (m) => norm(m.baseDesc || m.desc);
+    const pool = poolFor(state, t);
+    const exact = pool.find((m) => base(m) === d);
     if (exact && getCategory(state, exact.categoryId)) return exact.categoryId;
     const words = d.split(' ');
-    const byWord = pool.find((m) => words.includes(norm(m.desc)) || norm(m.desc).split(' ').some((w) => w.length > 3 && words.includes(w)));
+    const byWord = pool.find((m) => words.includes(base(m)) || base(m).split(' ').some((w) => w.length > 3 && words.includes(w)));
     if (byWord && getCategory(state, byWord.categoryId)) return byWord.categoryId;
     for (const [keys, cat] of KEYWORDS) {
       const c = getCategory(state, cat);
-      if (!c || (c.kind !== 'both' && c.kind !== type)) continue;
+      if (!c || (c.kind !== 'both' && c.kind !== t)) continue;
       if (words.some((w) => keys.includes(w))) return cat;
     }
     return null;
@@ -555,10 +870,11 @@
 
   function descSuggestions(state, type, limit = 40) {
     const seen = new Set(), out = [];
-    for (const m of sortMovements(live(state).filter((x) => x.type === type))) {
-      const k = norm(m.desc);
+    for (const m of poolFor(state, type)) {
+      const text = m.baseDesc || m.desc;
+      const k = norm(text);
       if (seen.has(k)) continue;
-      seen.add(k); out.push(m.desc);
+      seen.add(k); out.push(text);
       if (out.length >= limit) break;
     }
     return out;
@@ -568,7 +884,7 @@
   function topShortcuts(state, n = 6, today = todayStr()) {
     const since = addDays(today, -120);
     const groups = new Map();
-    for (const m of sortMovements(live(state).filter((x) => x.type !== 'transfer' && x.date >= since))) {
+    for (const m of sortMovements(live(state).filter((x) => x.type !== 'transfer' && x.type !== 'card' && !x.cardPayment && !x.debtId && x.date >= since))) {
       const k = m.type + '|' + norm(m.desc);
       const g = groups.get(k);
       if (g) g.count++; else groups.set(k, { count: 1, last: m });
@@ -657,11 +973,12 @@
   function toCSV(state, movements) {
     const cats = new Map(state.categories.map((c) => [c.id, c.name]));
     const accs = new Map(state.accounts.map((a) => [a.id, a.name]));
+    const cds = new Map((state.cards || []).map((c) => [c.id, c.name]));
     const head = ['Data', 'Tipo', 'Descrição', 'Categoria', 'Valor', 'Conta', 'Conta destino', 'Forma de pagamento', 'Situação', 'Observações'];
     const rows = movements.map((m) => [
       m.date.split('-').reverse().join('/'), TYPE_LABEL[m.type], m.desc, m.type === 'transfer' ? '' : cats.get(m.categoryId) || 'Outros',
-      plainMoney(m.amount), accs.get(m.accountId) || '', m.toAccountId ? accs.get(m.toAccountId) || '' : '', m.method,
-      m.status === 'planned' ? 'Previsto' : m.type === 'in' ? 'Recebido' : m.type === 'out' ? 'Pago' : 'Concluída', m.note,
+      plainMoney(m.amount), m.type === 'card' ? 'Cartão ' + (cds.get(m.cardId) || '') : accs.get(m.accountId) || '', m.toAccountId ? accs.get(m.toAccountId) || '' : '', m.method,
+      m.type === 'card' ? 'Compra no cartão' : m.status === 'planned' ? 'Previsto' : m.type === 'in' ? 'Recebido' : m.type === 'out' ? (m.cardPayment ? 'Fatura paga' : 'Pago') : 'Concluída', m.note,
     ]);
     return [head, ...rows].map((r) => r.map(csvCell).join(';')).join('\r\n');
   }
@@ -697,6 +1014,31 @@
       if (!c || typeof c.id !== 'string' || !c.name) throw new FinError(`Categoria ${i + 1} do backup está inválida.`);
       catIds.add(c.id);
     });
+    const cardIds = new Set();
+    (Array.isArray(d.cards) ? d.cards : []).forEach((c, i) => {
+      const bad = (why) => new FinError(`Cartão ${i + 1} do backup está inválido (${why}).`);
+      if (!c || typeof c.id !== 'string' || cardIds.has(c.id) || !c.name) throw bad('nome ou id');
+      cardIds.add(c.id);
+      if (!Number.isInteger(c.limit) || c.limit <= 0) throw bad('limite');
+      if (!dayOk(c.closingDay) || !dayOk(c.dueDay)) throw bad('dia de fechamento ou vencimento');
+      if (!accIds.has(c.accountId)) c.accountId = [...accIds][0];
+      c.archived = !!c.archived;
+    });
+    const cards = Array.isArray(d.cards) ? d.cards : [];
+    const debts = Array.isArray(d.debts) ? d.debts : [];
+    const debtIds = new Set();
+    debts.forEach((x, i) => {
+      const bad = (why) => new FinError(`Dívida ${i + 1} do backup está inválida (${why}).`);
+      if (!x || typeof x.id !== 'string' || debtIds.has(x.id) || !x.name) throw bad('nome ou id');
+      debtIds.add(x.id);
+      if (!Number.isInteger(x.installment) || x.installment <= 0) throw bad('parcela');
+      if (!Number.isInteger(x.total) || x.total < 1) throw bad('quantidade de parcelas');
+      if (!Number.isInteger(x.paidBefore) || x.paidBefore < 0) throw bad('parcelas já pagas');
+      if (!isValidDate(x.firstDue)) throw bad('vencimento');
+      if (!accIds.has(x.accountId)) x.accountId = [...accIds][0];
+      if (!catIds.has(x.categoryId)) x.categoryId = 'cat-outros';
+      x.creditor = String(x.creditor || ''); x.method = METHODS.includes(x.method) ? x.method : 'Pix';
+    });
     const rules = Array.isArray(d.recurring) ? d.recurring : [];
     const ruleIds = new Set();
     rules.forEach((r, i) => {
@@ -716,20 +1058,28 @@
       const bad = (why) => new FinError(`Lançamento ${i + 1} do backup está inválido (${why}).`);
       if (!m || typeof m.id !== 'string' || ids.has(m.id)) throw bad('id');
       ids.add(m.id);
-      if (!['in', 'out', 'transfer'].includes(m.type)) throw bad('tipo');
+      if (!['in', 'out', 'transfer', 'card'].includes(m.type)) throw bad('tipo');
       if (!Number.isInteger(m.amount) || m.amount <= 0) throw bad('valor');
       if (!isValidDate(m.date)) throw bad('data');
-      if (!accIds.has(m.accountId)) throw bad('conta');
+      if (m.type !== 'card' && !accIds.has(m.accountId)) throw bad('conta');
       if (m.type === 'transfer' && !accIds.has(m.toAccountId)) throw bad('conta de destino');
       if (!['done', 'planned'].includes(m.status)) throw bad('situação');
       if (m.type !== 'transfer' && !catIds.has(m.categoryId)) m.categoryId = 'cat-outros';
       m.desc = String(m.desc || ''); m.note = String(m.note || ''); m.method = ALL_METHODS.includes(m.method) ? m.method : 'Outro';
       m.deletedAt = m.deletedAt || null; m.dueDate = m.dueDate || null; m.seriesId = m.seriesId || null;
+      if (m.type === 'card') {
+        if (!cardIds.has(m.cardId)) throw bad('cartão');
+        m.accountId = null; m.status = 'done'; m.method = 'Crédito'; m.purchaseId = m.purchaseId || m.id;
+        m.instNo = Number.isInteger(m.instNo) ? m.instNo : 1; m.instTotal = Number.isInteger(m.instTotal) ? m.instTotal : 1; m.baseDesc = m.baseDesc || m.desc;
+      }
+      m.cardPayment = !!m.cardPayment;
+      if (m.cardPayment && !cardIds.has(m.cardId)) throw bad('cartão da fatura');
+      m.cardId = m.cardId || null; m.invoiceYm = m.invoiceYm || null; m.debtId = m.debtId || null; m.debtNo = Number.isInteger(m.debtNo) ? m.debtNo : null;
       m.ruleId = m.ruleId || null; m.ruleYm = m.ruleYm || null; if (m.plannedAmount != null && !Number.isInteger(m.plannedAmount)) m.plannedAmount = null;
     });
     const st = {
       app: APP_ID, schema: SCHEMA, createdAt: d.createdAt || nowISO(),
-      accounts: d.accounts, categories: d.categories, movements: d.movements, recurring: rules,
+      accounts: d.accounts, categories: d.categories, movements: d.movements, recurring: rules, cards, debts,
       log: Array.isArray(d.log) ? d.log.slice(-LOG_LIMIT) : [],
       settings: { onboarded: true, lastBackupAt: null, lastAccountId: null, lastMethod: null, ...(d.settings || {}) },
     };
@@ -746,6 +1096,9 @@
     accountBalance, totalBalance, monthSummary, byCategory, monthlySeries, balanceEvolution, alerts,
     filterMovements, suggestCategory, descSuggestions, topShortcuts,
     addCategory, updateCategory, deleteCategory, categoryUsage, addAccount, updateAccount, setAccountArchived,
+    getCard, activeCards, addCard, updateCard, setCardArchived, deleteCard, invoiceInfo, invoiceByKey, cardInvoices, cardSummary, syncInvoices, splitAmount,
+    addCardPurchase, purchaseMovements, updatePurchase, deletePurchase, restorePurchase,
+    getDebt, addDebt, updateDebt, deleteDebt, debtStats, committedInstallments,
     getRule, addRule, updateRule, setRuleActive, deleteRule, generateRecurring, recurringTotals, planMonth, dateInMonth,
     toCSV, exportBackup, validateBackup, describe,
   };

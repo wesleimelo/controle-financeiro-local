@@ -23,6 +23,17 @@ Para restaurar (ou passar para outro celular): **Restaurar de um arquivo**.
 Substitua os arquivos no repositório. Seus dados não são afetados, pois ficam no celular.
 Se um arquivo mudar, troque também `VERSION` no começo do `sw.js` para o iPhone pegar a versão nova.
 
+## Novidades da versão 1.2 (Fase 3)
+
+- **Cartões de crédito** (Mais → Cartões): cadastre limite, dia de fechamento e dia de vencimento.
+- **Compra no cartão**: botão **+** → aba **Cartão**. Dá para parcelar (2x, 3x…). A compra **não tira dinheiro da conta na hora**: ela entra na fatura certa (antes ou depois do fechamento).
+- **Fatura**: aparece sozinha em **Planejar** como "Fatura <cartão>". Ao pagar, o saldo cai **uma vez só** e o gasto não é contado de novo. Pagamento parcial deixa o restante em aberto. Dá para cancelar um pagamento.
+- **Limite disponível** e o que está comprometido nos próximos meses aparecem na tela inicial.
+- **Dívidas e parcelas** (Mais → Dívidas): ex.: Embreagem, 8x de R$ 170, 2 já pagas. As parcelas que faltam vão para os meses certos em Planejar; ao pagar (✓) o progresso atualiza.
+- O backup agora também guarda cartões e dívidas (backups antigos continuam funcionando).
+
+**Para atualizar:** no repositório do GitHub, substitua todos os arquivos pelos deste zip (mantenha a pasta icons). Feche e abra o app duas vezes no iPhone. Seus dados não são apagados.
+
 ## Novidades da versão 1.1 (Fase 2)
 - **Planejar** (nova aba): cada mês separado, com entradas previstas x recebidas, despesas fixas, parcelas/séries,
   variáveis, o que falta pagar e o saldo projetado do fim do mês. Navegue pelas setas.

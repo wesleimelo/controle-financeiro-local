@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = FinLogic;
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -30,7 +30,9 @@
     saving = saving.then(() => DB.set('state', S)).catch((e) => toast('Não consegui salvar os dados: ' + (e && e.message ? e.message : e), { err: true, ms: 9000 }));
     return saving;
   }
-  function commit() { persist(); render(); }
+  const refreshers = new Set();
+  function bindLive(layer, draw) { layer._refresh = draw; refreshers.add(draw); draw(); }
+  function commit() { persist(); render(); refreshers.forEach((fn) => { try { fn(); } catch (e) { console.error(e); } }); }
 
   // ---------- datas ----------
   const shortDate = (d) => d.slice(8, 10) + '/' + d.slice(5, 7);
@@ -88,6 +90,7 @@
   function closeLayer(layer) {
     if (!layer || !layer.isConnected) return;
     layer.classList.remove('open');
+    if (layer._refresh) refreshers.delete(layer._refresh);
     const i = layers.indexOf(layer);
     if (i > -1) layers.splice(i, 1);
     if (!layers.length) document.body.style.overflow = '';
@@ -139,15 +142,22 @@
   }
 
   // ---------- peças de tela ----------
-  const sign = (m) => (m.type === 'in' ? '+' : m.type === 'out' ? '−' : '');
-  const amtClass = (m) => (m.type === 'in' ? 'green' : m.type === 'out' ? 'red' : 'blue');
+  const tcls = (t) => (t === 'card' ? 'cc' : t);
+  const sign = (m) => (m.type === 'in' ? '+' : m.type === 'out' || m.type === 'card' ? '−' : '');
+  const amtClass = (m) => (m.type === 'in' ? 'green' : m.type === 'out' ? 'red' : m.type === 'card' ? 'purple' : 'blue');
 
   function movInfo(m) {
     const c = L.getCategory(S, m.categoryId), a = L.getAccount(S, m.accountId), to = m.toAccountId ? L.getAccount(S, m.toAccountId) : null;
+    if (m.type === 'card') {
+      const cd = L.getCard(S, m.cardId), inv = cd ? L.invoiceInfo(cd, m.date) : null;
+      return { icon: c ? c.emoji : '💳', sub: `${c ? c.name : 'Outros'} · 💳 ${cd ? cd.name : 'Cartão'}${inv ? ' · fatura ' + shortDate(inv.dueDate) : ''}` };
+    }
+    if (m.cardPayment) { const cd = L.getCard(S, m.cardId); return { icon: '💳', sub: `Cartão ${cd ? cd.name : ''} · fatura de ${cap(shortMonth(m.invoiceYm))}` }; }
     const icon = m.type === 'transfer' ? '↔️' : (c ? c.emoji : '📦');
-    const sub = m.type === 'transfer'
+    let sub = m.type === 'transfer'
       ? `${a ? a.name : '?'} → ${to ? to.name : '?'}`
       : `${c ? c.name : 'Outros'} · ${a ? a.name : '?'}${m.method && m.method !== 'Outro' ? ' · ' + m.method : ''}`;
+    if (m.debtId) { const d = L.getDebt(S, m.debtId); if (d) sub = `${d.creditor ? d.creditor + ' · ' : ''}parcela ${m.debtNo}/${d.total} · ${a ? a.name : '?'}`; }
     return { icon, sub };
   }
 
@@ -271,9 +281,11 @@
 
     h += `<div class="grid2">
       <div class="card stat"><div class="k"><i class="dot" style="background:var(--green)"></i>Recebido</div><div class="v num green">${esc(fm(sm.received))}</div><div class="d">entradas no mês</div></div>
-      <div class="card stat"><div class="k"><i class="dot" style="background:var(--red)"></i>Gasto</div><div class="v num red">${esc(fm(sm.spent))}</div><div class="d">${sm.paidOutCount} ${sm.paidOutCount === 1 ? 'saída paga' : 'saídas pagas'}</div></div>
+      <div class="card stat"><div class="k"><i class="dot" style="background:var(--red)"></i>Gasto</div><div class="v num red">${esc(fm(sm.spent))}</div><div class="d">${sm.paidOutCount} ${sm.paidOutCount === 1 ? 'saída paga' : 'saídas pagas'}${sm.cardSpent ? ` + ${esc(fm(sm.cardSpent))} no cartão` : ''}</div></div>
       <div class="card stat"><div class="k"><i class="dot" style="background:var(--purple)"></i>A pagar</div><div class="v num purple">${esc(fm(sm.toPay))}</div><div class="d">${sm.pendingOutCount} ${sm.pendingOutCount === 1 ? 'conta pendente' : 'contas pendentes'}</div></div>
       <div class="card stat"><div class="k"><i class="dot" style="background:var(--blue)"></i>A receber</div><div class="v num blue">${esc(fm(sm.toReceive))}</div><div class="d">previsto, ainda não entrou</div></div></div>`;
+
+    h += homeCardsDebts(today);
 
     const evo = L.balanceEvolution(S, ym, today);
     if (evo.length > 1) h += `<div class="card"><h2>Evolução do saldo</h2>${lineChart(evo)}<div class="legend"><span>dia 1</span><span style="margin-left:auto">${isCur ? 'hoje' : 'fim do mês'}: <b class="num" style="color:var(--text)">${esc(fm(evo[evo.length - 1].balance))}</b></span></div></div>`;
@@ -302,7 +314,7 @@
     const list = L.filterMovements(S, movFilter());
     if (!list.length) return `<div class="empty"><span class="e">🔎</span>${UI.q || UI.type || UI.status || UI.cat || UI.method || UI.acc ? 'Nada encontrado com esses filtros.' : 'Nenhum lançamento neste período.'}</div>`;
     let inn = 0, out = 0;
-    list.forEach((m) => { if (m.status === 'done') { if (m.type === 'in') inn += m.amount; else if (m.type === 'out') out += m.amount; } });
+    list.forEach((m) => { if (m.status === 'done') { if (m.type === 'in') inn += m.amount; else if ((m.type === 'out' && !m.cardPayment) || m.type === 'card') out += m.amount; } });
     let h = `<div class="totals"><span>${list.length} ${list.length === 1 ? 'lançamento' : 'lançamentos'}</span><span class="green">Entradas ${esc(fm(inn))}</span><span class="red">Saídas ${esc(fm(out))}</span></div>`;
     let cur = null, buf = [];
     const flush = () => { if (cur) h += `<div class="day"><span>${esc(dayLabel(cur))}</span></div><div class="list">${buf.join('')}</div>`; buf = []; };
@@ -317,7 +329,7 @@
     return `<div class="top ${UI.scope === 'month' ? 'stack' : ''}"><h1>Movimentos</h1>${UI.scope === 'month' ? monthNav() : ''}</div>
       <div class="search">${I.search}<input id="q" type="search" inputmode="search" enterkeyhint="search" placeholder="Buscar descrição, categoria, valor…" value="${esc(UI.q)}" autocomplete="off" aria-label="Buscar movimentações"></div>
       <div class="chips scroll">
-        ${chip('Tudo', !UI.type && !UI.status, 'data-act="ftype" data-v=""')}${chip('Entradas', UI.type === 'in', 'data-act="ftype" data-v="in"')}${chip('Saídas', UI.type === 'out', 'data-act="ftype" data-v="out"')}${chip('Transf.', UI.type === 'transfer', 'data-act="ftype" data-v="transfer"')}${chip('Previstos', UI.status === 'planned', 'data-act="fstatus"')}
+        ${chip('Tudo', !UI.type && !UI.status, 'data-act="ftype" data-v=""')}${chip('Entradas', UI.type === 'in', 'data-act="ftype" data-v="in"')}${chip('Saídas', UI.type === 'out', 'data-act="ftype" data-v="out"')}${chip('Transf.', UI.type === 'transfer', 'data-act="ftype" data-v="transfer"')}${chip('Cartão', UI.type === 'card', 'data-act="ftype" data-v="card"')}${chip('Previstos', UI.status === 'planned', 'data-act="fstatus"')}
         ${chip(UI.scope === 'month' ? '📅 Só este mês' : '♾️ Todos os meses', UI.scope === 'all', 'data-act="scope"')}${chip(`⚙️ Filtros${n ? ' (' + n + ')' : ''}`, n > 0, 'data-act="filters"')}</div>
       <div id="mov-list">${movList()}</div>`;
   }
@@ -348,6 +360,8 @@
       <div class="list menu">
         ${item('🏦', 'Contas e saldos', `${L.activeAccounts(S).length} ${L.activeAccounts(S).length === 1 ? 'conta' : 'contas'} ativas`, 'm-accounts')}
         ${item('🔁', 'Despesas fixas', S.recurring.length ? `${L.recurringTotals(S).count} ativas · ${fm(L.recurringTotals(S).out)} por mês` : 'Internet, faculdade, assinaturas…', 'm-rules')}
+        ${item('💳', 'Cartões de crédito', L.activeCards(S).length ? `${L.activeCards(S).length} ${L.activeCards(S).length === 1 ? 'cartão' : 'cartões'} · usado ${fm(L.committedInstallments(S).card)}` : 'Faturas, limite e compras parceladas', 'm-cards')}
+        ${item('🧾', 'Dívidas e parcelas', S.debts.length ? `${S.debts.length} ${S.debts.length === 1 ? 'dívida' : 'dívidas'} · faltam ${fm(L.committedInstallments(S).debts)}` : 'Embreagem, empréstimos, acordos…', 'm-debts')}
         ${item('🏷️', 'Categorias', `${S.categories.length} categorias`, 'm-cats')}
         ${item('💾', 'Backup e restauração', last ? 'Último backup: ' + dateTimeBR(last) : 'Nenhum backup feito ainda', 'm-backup')}
         ${item('📤', 'Exportar planilha (CSV)', 'Abre no Excel e no Planilhas', 'm-csv')}
@@ -388,6 +402,8 @@
   function openMovementForm(opts = {}) {
     const ed = opts.id ? L.getMovement(S, opts.id) : null;
     if (opts.id && (!ed || ed.deletedAt)) return;
+    if (ed && ed.type === 'card') { openPurchase(ed.purchaseId); return; }
+    if (ed && ed.cardPayment) { openInvoice(ed.cardId, ed.invoiceYm); return; }
     const act = L.activeAccounts(S);
     const pre = opts.prefill || {};
     const validAcc = (id) => act.find((a) => a.id === id);
@@ -402,6 +418,8 @@
       statusTouched: !!(ed || opts.planned),
       date: ed ? ed.date : L.todayStr(),
       repeat: 1,
+      cardId: (L.getCard(S, pre.cardId) && !L.getCard(S, pre.cardId).archived ? pre.cardId : (L.activeCards(S)[0] || {}).id) || null,
+      installments: 1,
     };
     if (F.method === 'Transferência') F.method = 'Pix';
     if (!F.toAccountId) F.toAccountId = (act.find((a) => a.id !== F.accountId) || {}).id || null;
@@ -413,31 +431,33 @@
     };
 
     const body = `<form id="mf" novalidate autocomplete="off">
-      <div class="seg" role="tablist" aria-label="Tipo"><button type="button" data-t="out" class="out">Saída</button><button type="button" data-t="in" class="in">Entrada</button><button type="button" data-t="transfer" class="transfer">Transferência</button></div>
+      <div class="seg seg4" role="tablist" aria-label="Tipo"><button type="button" data-t="out" class="out">Saída</button><button type="button" data-t="in" class="in">Entrada</button><button type="button" data-t="transfer" class="transfer">Transf.</button><button type="button" data-t="card" class="cc">Cartão</button></div>
       <div class="amount-wrap" id="aw"><span>R$</span><input id="f-amount" inputmode="decimal" autocomplete="off" placeholder="0,00" aria-label="Valor" value="${ed ? esc(L.plainMoney(ed.amount)) : pre.amount ? esc(L.plainMoney(pre.amount)) : ''}"></div>
       <div class="field" id="fld-desc"><label for="f-desc">Descrição</label><input class="inp" id="f-desc" maxlength="80" autocomplete="off" autocapitalize="sentences" placeholder="Ex.: Gasolina" value="${esc(ed ? ed.desc : pre.desc || '')}"><div class="chips scroll" id="sugg" style="margin:8px -16px 0"></div></div>
       <div class="field" id="fld-cat"><div class="lab">Categoria</div><div class="chips" id="cats"></div></div>
       <div class="field"><label for="f-date">Data</label><div class="two"><input type="date" class="inp" id="f-date" value="${esc(F.date)}"><div class="chips" id="dayq" style="align-content:center"><button type="button" class="chip" data-d="0">Hoje</button><button type="button" class="chip" data-d="-1">Ontem</button></div></div></div>
       <div class="field" id="fld-acc"></div>
+      <div class="field hidden" id="fld-inst"></div>
       <div class="field" id="fld-method"><div class="lab">Forma de pagamento</div><div class="chips" id="methods"></div></div>
       <div class="field" id="fld-status"><div class="lab">Situação</div><div class="seg two" id="status-seg"></div><div class="hint" id="status-hint"></div></div>
       <div class="field"><label for="f-note">Observações (opcional)</label><textarea class="inp" id="f-note" rows="2" maxlength="300">${esc(ed ? ed.note : '')}</textarea></div>
       ${ed ? '' : `<div class="field" id="fld-repeat"><label for="f-repeat">Repetir todo mês</label><select class="inp" id="f-repeat">${[[1, 'Não repetir'], [2, '2 meses'], [3, '3 meses'], [4, '4 meses'], [6, '6 meses'], [8, '8 meses'], [12, '12 meses'], [24, '24 meses']].map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select><div class="hint">Os meses seguintes entram como <b>previstos</b> e não mexem no saldo até você confirmar.</div></div>`}
       ${ed && ed.seriesId ? '<p class="note">Este lançamento faz parte de uma série mensal. Mudanças aqui valem só para este mês.</p>' : ''}
       ${ed && ed.ruleId && L.getRule(S, ed.ruleId) ? `<p class="note">Vem da despesa fixa “${esc(L.getRule(S, ed.ruleId).name)}”. Mudanças aqui valem só para este mês.</p><button type="button" class="btn" id="open-rule" style="width:100%;margin-bottom:12px">🔁 Editar a despesa fixa</button>` : ''}
+      ${ed && ed.debtId && L.getDebt(S, ed.debtId) ? `<p class="note">Parcela ${ed.debtNo} de ${L.getDebt(S, ed.debtId).total} da dívida “${esc(L.getDebt(S, ed.debtId).name)}”. Mudanças aqui valem só para esta parcela. Para mudar as outras, edite a dívida.</p><button type="button" class="btn" id="open-debt" style="width:100%;margin-bottom:12px">🧾 Abrir a dívida</button>` : ''}
       ${ed && ed.status === 'planned' ? `<button type="button" class="btn" id="mark-done" style="width:100%;margin-bottom:12px">✓ Marcar como ${ed.type === 'in' ? 'recebido' : 'pago'}</button>` : ''}
       <p class="err" id="err" role="alert"></p></form>`;
     const foot = ed
-      ? `<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button><button type="button" class="btn primary" id="save">Salvar</button>`
+      ? `${ed.debtId ? '' : '<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button>'}<button type="button" class="btn primary" id="save">Salvar</button>`
       : `<button type="button" class="btn primary" id="save">Salvar</button>`;
     const layer = sheet({ title: ed ? 'Editar movimentação' : 'Nova movimentação', body, foot });
     const q = (s) => $(s, layer);
     const setErr = (t) => { q('#err').textContent = t || ''; };
 
-    const catsFor = () => S.categories.filter((c) => c.kind === F.type || c.kind === 'both');
+    const catsFor = () => S.categories.filter((c) => c.kind === (F.type === 'card' ? 'out' : F.type) || c.kind === 'both');
     function renderCats() {
       if (F.categoryId && !catsFor().some((c) => c.id === F.categoryId)) { const cur = L.getCategory(S, F.categoryId); if (!(ed && cur)) F.categoryId = null; }
-      q('#cats').innerHTML = catsFor().map((c) => `<button type="button" class="chip ${F.type} ${c.id === F.categoryId ? 'on' : ''}" data-c="${esc(c.id)}">${c.emoji} ${esc(c.name)}</button>`).join('') + `<button type="button" class="chip dashed" data-newcat>＋ Nova</button>`;
+      q('#cats').innerHTML = catsFor().map((c) => `<button type="button" class="chip ${tcls(F.type)} ${c.id === F.categoryId ? 'on' : ''}" data-c="${esc(c.id)}">${c.emoji} ${esc(c.name)}</button>`).join('') + `<button type="button" class="chip dashed" data-newcat>＋ Nova</button>`;
     }
     function renderSugg() {
       const txt = L.norm(q('#f-desc').value);
@@ -445,7 +465,34 @@
       q('#sugg').innerHTML = list.map((d) => `<button type="button" class="chip sm" data-s="${esc(d)}" style="margin-right:8px">${esc(d)}</button>`).join('');
       q('#sugg').style.display = list.length ? '' : 'none';
     }
+    function renderPreview() {
+      const pv = q('#inst-preview'); if (!pv) return;
+      const card = L.getCard(S, F.cardId), date = q('#f-date').value;
+      if (!card || !L.isValidDate(date)) { pv.textContent = ''; return; }
+      const inv = L.invoiceInfo(card, date), total = L.parseMoney(q('#f-amount').value);
+      let t = `Entra na fatura que fecha ${shortDate(inv.closingDate)} e vence ${shortDate(inv.dueDate)}.`;
+      if (total && total > 0) {
+        const parts = L.splitAmount(total, F.installments);
+        if (F.installments > 1) t = `${F.installments}x de ${fm(parts[parts.length - 1])}${parts[0] !== parts[parts.length - 1] ? ` (a 1ª de ${fm(parts[0])})` : ''}. ` + t;
+        const avail = L.cardSummary(S, card.id).available;
+        if (total > avail) t += ` ⚠️ Passa do limite disponível (${fm(avail)}).`;
+      }
+      pv.textContent = t;
+    }
+    function renderInst() {
+      const el = q('#fld-inst'); if (!el) return;
+      if (F.type !== 'card') { el.innerHTML = ''; return; }
+      if (!L.activeCards(S).length) { el.innerHTML = `<div class="banner info"><span>💳</span><div>Você ainda não cadastrou nenhum cartão.<br><button type="button" class="btn primary sm" data-newcard>＋ Cadastrar cartão</button></div></div>`; return; }
+      const opts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 18, 24, 36, 48];
+      el.innerHTML = `<label for="f-inst">Parcelas</label><select class="inp" id="f-inst">${opts.map((n) => `<option value="${n}" ${n === F.installments ? 'selected' : ''}>${n === 1 ? 'À vista (1x)' : n + 'x'}</option>`).join('')}</select><div class="hint" id="inst-preview"></div>`;
+      renderPreview();
+    }
     function renderAcc() {
+      if (F.type === 'card') {
+        const cards = L.activeCards(S);
+        q('#fld-acc').innerHTML = cards.length ? `<label for="f-card">No cartão</label><select class="inp" id="f-card">${cards.map((c) => `<option value="${esc(c.id)}" ${c.id === F.cardId ? 'selected' : ''}>${esc(c.name)} — disponível ${esc(fm(L.cardSummary(S, c.id).available))}</option>`).join('')}</select>` : '';
+        return;
+      }
       if (F.type === 'transfer') {
         q('#fld-acc').innerHTML = `<div class="two"><div><label for="f-acc">De</label><select class="inp" id="f-acc">${accOpts(F.accountId, ed && ed.accountId)}</select></div><div><label for="f-to">Para</label><select class="inp" id="f-to">${accOpts(F.toAccountId, ed && ed.toAccountId)}</select></div></div>`;
       } else {
@@ -462,13 +509,15 @@
     }
     function renderType() {
       $$('.seg:not(.two) button', layer).forEach((b) => b.classList.toggle('on', b.dataset.t === F.type));
-      $$('.seg:not(.two) button', layer).forEach((b) => { if (b.dataset.t === F.type) b.classList.add(F.type); });
-      q('#aw').className = 'amount-wrap ' + F.type;
-      const tr = F.type === 'transfer';
-      ['#fld-cat', '#fld-method', '#fld-status', '#fld-repeat'].forEach((s) => { const el = q(s); if (el) el.classList.toggle('hidden', tr); });
+      $$('.seg:not(.two) button', layer).forEach((b) => { if (b.dataset.t === F.type) b.classList.add(tcls(F.type)); });
+      q('#aw').className = 'amount-wrap ' + tcls(F.type);
+      const tr = F.type === 'transfer', cd = F.type === 'card';
+      { const el = q('#fld-cat'); if (el) el.classList.toggle('hidden', tr); }
+      ['#fld-method', '#fld-status', '#fld-repeat'].forEach((s) => { const el = q(s); if (el) el.classList.toggle('hidden', tr || cd); });
+      q('#fld-inst').classList.toggle('hidden', !cd);
       q('#fld-desc').classList.toggle('hidden', false);
-      q('#f-desc').placeholder = tr ? 'Ex.: Saque para o caixa (opcional)' : F.type === 'in' ? 'Ex.: Salário' : 'Ex.: Gasolina';
-      renderCats(); renderSugg(); renderAcc(); renderStatus(); renderMethods();
+      q('#f-desc').placeholder = tr ? 'Ex.: Saque para o caixa (opcional)' : cd ? 'Ex.: Notebook' : F.type === 'in' ? 'Ex.: Salário' : 'Ex.: Gasolina';
+      renderCats(); renderSugg(); renderAcc(); renderInst(); renderStatus(); renderMethods();
     }
     renderType();
 
@@ -479,25 +528,26 @@
       else if (t.hasAttribute('data-newcat')) openCategoryEditor({ kind: F.type, onSaved: (c) => { F.categoryId = c.id; F.catTouched = true; renderCats(); } });
       else if (t.dataset.m) { F.method = t.dataset.m; renderMethods(); }
       else if (t.dataset.st) { F.status = t.dataset.st; F.statusTouched = true; renderStatus(); }
-      else if (t.dataset.d !== undefined) { F.date = L.addDays(today, Number(t.dataset.d)); q('#f-date').value = F.date; syncStatusByDate(); }
+      else if (t.hasAttribute('data-newcard')) openCardEditor(null, () => { F.cardId = F.cardId || (L.activeCards(S)[0] || {}).id || null; renderAcc(); renderInst(); });
+      else if (t.dataset.d !== undefined) { F.date = L.addDays(today, Number(t.dataset.d)); q('#f-date').value = F.date; syncStatusByDate(); renderPreview(); }
       else if (t.dataset.s !== undefined) {
         q('#f-desc').value = t.dataset.s;
         const last = lastMatching(t.dataset.s, F.type);
         if (last) {
           if (!F.catTouched && last.categoryId) F.categoryId = last.categoryId;
           if (F.type !== 'transfer') { F.method = last.method !== 'Transferência' ? last.method : F.method; if (act.some((a) => a.id === last.accountId)) F.accountId = last.accountId; }
-          if (!q('#f-amount').value.trim()) q('#f-amount').value = L.plainMoney(last.amount);
+          if (!q('#f-amount').value.trim() && F.type !== 'card') q('#f-amount').value = L.plainMoney(last.amount);
           renderCats(); renderAcc(); renderMethods();
         }
         renderSugg(); q('#f-amount').focus({ preventScroll: true });
       }
     });
     function syncStatusByDate() {
-      if (!ed && !F.statusTouched && F.type !== 'transfer') { F.status = F.date > today ? 'planned' : 'done'; renderStatus(); }
+      if (!ed && !F.statusTouched && F.type !== 'transfer' && F.type !== 'card') { F.status = F.date > today ? 'planned' : 'done'; renderStatus(); }
     }
     layer.addEventListener('input', (e) => {
       const id = e.target.id;
-      if (id === 'f-amount') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; }
+      if (id === 'f-amount') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; renderPreview(); }
       else if (id === 'f-desc') {
         if (!F.catTouched) { const sc = L.suggestCategory(S, e.target.value, F.type); if (sc !== F.categoryId) { F.categoryId = sc; renderCats(); } }
         renderSugg();
@@ -505,7 +555,9 @@
     });
     layer.addEventListener('change', (e) => {
       const id = e.target.id;
-      if (id === 'f-date') { F.date = e.target.value; syncStatusByDate(); }
+      if (id === 'f-date') { F.date = e.target.value; syncStatusByDate(); renderPreview(); }
+      else if (id === 'f-card') { F.cardId = e.target.value; renderPreview(); }
+      else if (id === 'f-inst') { F.installments = Number(e.target.value); renderPreview(); }
       else if (id === 'f-acc') { F.accountId = e.target.value; if (F.type === 'transfer' && F.toAccountId === F.accountId) { F.toAccountId = (act.find((a) => a.id !== F.accountId) || {}).id || null; renderAcc(); } }
       else if (id === 'f-to') F.toAccountId = e.target.value;
       else if (id === 'f-repeat') { F.repeat = Number(e.target.value); if (F.repeat > 1 && !F.statusTouched) { /* mantém o status escolhido para o 1º mês */ } }
@@ -517,6 +569,18 @@
       const amount = L.parseMoney(q('#f-amount').value);
       if (amount == null || amount <= 0) { setErr('Informe um valor válido. Ex.: 25 ou 25,90'); q('#f-amount').focus(); return; }
       const desc = q('#f-desc').value;
+      if (F.type === 'card') {
+        busy = true;
+        try {
+          const list = L.addCardPurchase(S, { cardId: F.cardId, desc, amount, installments: F.installments, date: q('#f-date').value, categoryId: F.categoryId || L.suggestCategory(S, desc, 'out') || 'cat-outros', note: q('#f-note').value });
+          commit(); closeLayer(layer);
+          toast(`Compra de ${fm(amount)} no cartão salva${F.installments > 1 ? ` em ${F.installments}x` : ''}`, { action: 'Desfazer', onAction: () => { L.deletePurchase(S, list[0].purchaseId); commit(); } });
+        } catch (err) {
+          busy = false;
+          if (err instanceof L.FinError) setErr(err.message); else { console.error(err); setErr('Erro inesperado: ' + err.message); }
+        }
+        return;
+      }
       const input = {
         type: F.type, desc, amount, date: q('#f-date').value, method: F.method, accountId: F.accountId, toAccountId: F.toAccountId,
         categoryId: F.categoryId || L.suggestCategory(S, desc, F.type) || 'cat-outros', status: F.status, note: q('#f-note').value,
@@ -542,7 +606,10 @@
     q('#save').addEventListener('click', submit);
     q('#mf').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
     if (ed) {
-      q('#del').addEventListener('click', async () => {
+      const odb = q('#open-debt');
+      if (odb) odb.addEventListener('click', () => { closeLayer(layer); openDebt(ed.debtId); });
+      const delBtn = q('#del');
+      if (delBtn) delBtn.addEventListener('click', async () => {
         const ok = await ask({ title: 'Excluir este lançamento?', text: `${ed.desc} · ${fm(ed.amount)} em ${fullDate(ed.date)}. Você poderá desfazer logo depois.`, ok: 'Excluir', danger: true });
         if (!ok) return;
         L.deleteMovement(S, ed.id); commit(); closeLayer(layer);
@@ -558,7 +625,7 @@
     if (!ed && pre.desc && !pre.amount) q('#f-amount').focus({ preventScroll: true });
   }
 
-  function openMarkDone(id) {
+  function openMarkDone(id, after) {
     const m = L.getMovement(S, id);
     if (!m || m.deletedAt || m.status !== 'planned') return;
     const inc = m.type === 'in';
@@ -568,15 +635,15 @@
       <div class="field"><label for="d-amount">${inc ? 'Valor recebido' : 'Valor pago'} (R$)</label><input class="inp" id="d-amount" inputmode="decimal" autocomplete="off" value="${esc(L.plainMoney(m.amount))}"><div class="hint">Veio diferente do previsto? Ajuste aqui. O valor previsto fica guardado.</div></div>
       <div class="field"><label for="d-acc">${inc ? 'Entrou na conta' : 'Saiu da conta'}</label><select class="inp" id="d-acc">${act.map((a) => `<option value="${esc(a.id)}" ${a.id === m.accountId ? 'selected' : ''}>${esc(a.name)} — ${esc(fm(L.accountBalance(S, a.id)))}</option>`).join('')}</select></div>
       <p class="err" id="err" role="alert"></p>`;
-    const layer = sheet({ title: inc ? 'Confirmar recebimento' : 'Confirmar pagamento', body, foot: `<button type="button" class="btn primary" id="ok">${inc ? 'Confirmar recebimento' : 'Confirmar pagamento'}</button>` });
+    const layer = sheet({ title: m.cardPayment ? 'Pagar fatura' : inc ? 'Confirmar recebimento' : 'Confirmar pagamento', body, foot: `<button type="button" class="btn primary" id="ok">${inc ? 'Confirmar recebimento' : 'Confirmar pagamento'}</button>` });
     $('#d-amount', layer).addEventListener('input', (e) => { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; });
     $('#ok', layer).addEventListener('click', () => {
       try {
         const amt = L.parseMoney($('#d-amount', layer).value);
         if (amt == null || amt <= 0) throw new L.FinError('Informe um valor válido. Ex.: 120 ou 120,50');
         const { before } = L.markDone(S, id, { date: $('#d-date', layer).value, accountId: $('#d-acc', layer).value, amount: amt });
-        commit(); closeLayer(layer);
-        toast(inc ? 'Recebimento confirmado' : 'Pagamento confirmado', { action: 'Desfazer', onAction: () => { L.applySnapshot(S, id, before, undefined, 'Desfez confirmação'); commit(); } });
+        commit(); closeLayer(layer); after && after();
+        toast(m.cardPayment ? 'Fatura paga' : inc ? 'Recebimento confirmado' : 'Pagamento confirmado', { action: 'Desfazer', onAction: () => { L.applySnapshot(S, id, before, undefined, 'Desfez confirmação'); commit(); after && after(); } });
       } catch (e) { if (e instanceof L.FinError) $('#err', layer).textContent = e.message; else throw e; }
     });
   }
@@ -690,7 +757,7 @@
   // ---------- planejamento ----------
   function autoGenerate() {
     const upto = UI.tab === 'plan' || UI.tab === 'home' ? UI.ym : null;
-    try { if (L.generateRecurring(S, L.todayStr(), upto)) persist(); } catch (e) { console.error(e); }
+    try { const ch = L.generateRecurring(S, L.todayStr(), upto) + L.syncInvoices(S, L.todayStr()); if (ch) persist(); } catch (e) { console.error(e); }
   }
 
   function planView() {
@@ -737,10 +804,10 @@
       return `<div class="hbar"><div class="h"><span>${emoji} ${label}</span><span class="num">${esc(fm(total))}</span></div><div class="track"><div class="fill" style="width:${Math.round((g.paid / total) * 100)}%"></div></div>
         <div class="note" style="margin-top:4px">${esc(fm(g.paid))} pago · ${esc(fm(g.pending))} a pagar</div></div>`;
     };
-    const groups = grp('Despesas fixas', '🔁', p.fixed) + grp('Parcelas e séries', '🧾', p.series) + grp('Variáveis e avulsas', '🛒', p.other);
+    const groups = grp('Despesas fixas', '🔁', p.fixed) + grp('Dívidas e parcelas', '🧾', p.debts) + grp('Faturas do cartão', '💳', p.card) + grp('Séries mensais', '📆', p.series) + grp('Variáveis e avulsas', '🛒', p.other);
     h += `<div class="card"><h2>Despesas</h2>${groups || '<div class="note">Nenhuma despesa neste mês.</div>'}
       <div class="kv"><span>Total de despesas</span><b class="num">${esc(fm(p.outTotal))}</b></div>
-      <div class="kv"><span>Sobra prevista do mês</span><b class="num ${p.net < 0 ? 'red' : 'green'}">${esc(fm(p.net))}</b></div></div>`;
+      <div class="kv"><span>Sobra prevista do mês</span><b class="num ${p.net < 0 ? 'red' : 'green'}">${esc(fm(p.net))}</b></div>${p.card.paid + p.card.pending ? '<p class="note" style="margin:8px 0 0">As compras no cartão entram aqui quando a fatura é paga.</p>' : ''}</div>`;
 
     if (p.planned.length) {
       const toPay = p.planned.filter((m) => m.type === 'out').reduce((t, m) => t + m.amount, 0);
@@ -858,6 +925,294 @@
     }
   }
 
+
+  // ---------- cartões e dívidas ----------
+  const INV_ST = { open: ['Aberta', 'info'], closed: ['Fechada', 'warn'], overdue: ['Vencida', 'late'], paid: ['Paga', 'ok'] };
+  const invPill = (st) => `<span class="pill ${INV_ST[st][1]}">${INV_ST[st][0]}</span>`;
+  const accNameOf = (m) => (L.getAccount(S, m.accountId) || {}).name || '';
+
+  function homeCardsDebts(today) {
+    const cards = L.activeCards(S).map((c) => L.cardSummary(S, c.id, today));
+    const debts = S.debts.map((d) => L.debtStats(S, d.id));
+    if (!cards.length && !debts.length) return '';
+    let h = '<div class="section-t">Cartões e dívidas</div>';
+    for (const x of cards) {
+      h += `<button type="button" class="card cardbtn" data-act="open-card" data-id="${esc(x.card.id)}">
+        <div class="rowline"><b>💳 ${esc(x.card.name)}</b><span class="num ${x.used > 0 ? 'purple' : 'muted'}">${esc(fm(x.used))} usado</span></div>
+        <div class="track"><div class="fill" style="width:${Math.round(x.usedPct * 100)}%"></div></div>
+        <div class="rowline note"><span>Disponível ${esc(fm(x.available))}</span><span>${x.next ? `Fatura ${esc(fm(x.next.outstanding))} · vence ${esc(shortDate(x.next.dueDate))}` : 'Sem fatura a pagar'}</span></div></button>`;
+    }
+    if (debts.length) {
+      const rem = debts.reduce((t, d) => t + d.remainingAmount, 0);
+      const open = debts.filter((d) => !d.finished);
+      const next = open.map((d) => d.next).filter(Boolean).sort((a, b) => a.date.localeCompare(b.date))[0];
+      h += `<button type="button" class="card cardbtn" data-act="m-debts">
+        <div class="rowline"><b>🧾 Dívidas</b><span class="num ${rem > 0 ? 'purple' : 'green'}">${rem > 0 ? esc(fm(rem)) + ' faltam' : 'Tudo quitado'}</span></div>
+        <div class="rowline note" style="margin-top:8px"><span>${open.length} em andamento</span><span>${next ? `Próxima: ${esc(next.desc)} · ${esc(shortDate(next.date))}` : ''}</span></div></button>`;
+    }
+    const cm = L.committedInstallments(S, today);
+    if (cm.total > 0) h += `<p class="note" style="margin:-4px 4px 14px">Comprometido em parcelas e faturas: <b class="num" style="color:var(--text)">${esc(fm(cm.total))}</b></p>`;
+    return h;
+  }
+
+  // ----- cartões -----
+  function openCards() {
+    const layer = sheet({ title: 'Cartões de crédito', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const act = L.activeCards(S), arch = S.cards.filter((c) => c.archived);
+      const row = (c) => { const x = L.cardSummary(S, c.id); return `<button type="button" class="row" data-card="${esc(c.id)}"><span class="ic">💳</span><span class="mid"><span class="t">${esc(c.name)}</span><span class="s">Fecha dia ${c.closingDay} · vence dia ${c.dueDay} · limite ${esc(fm(c.limit))}</span></span><span class="amt num">${esc(fm(x.used))}<small>usado</small></span></button>`; };
+      $('.body', layer).innerHTML = `<button type="button" class="btn primary" data-newcard style="width:100%;margin-bottom:14px">＋ Novo cartão</button>
+        ${act.length ? `<div class="list">${act.map(row).join('')}</div>` : '<div class="empty"><span class="e">💳</span>Cadastre seu cartão com limite, dia de fechamento e dia de vencimento. As compras viram fatura sozinhas.</div>'}
+        ${arch.length ? `<div class="section-t">Arquivados</div><div class="list">${arch.map(row).join('')}</div>` : ''}
+        <p class="note">Compra no cartão <b>não</b> tira dinheiro da conta na hora: ela entra na fatura. O dinheiro só sai quando você paga a fatura.</p>`;
+    });
+    layer.addEventListener('click', (e) => {
+      const r = e.target.closest('[data-card]');
+      if (r) openCard(r.dataset.card);
+      else if (e.target.closest('[data-newcard]')) openCardEditor(null);
+    });
+  }
+
+  function openCard(id) {
+    if (!L.getCard(S, id)) return;
+    const layer = sheet({ title: 'Cartão', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const c = L.getCard(S, id);
+      if (!c) { closeLayer(layer); return; }
+      $('.head h3', layer).textContent = c.name;
+      const today = L.todayStr(), x = L.cardSummary(S, id, today);
+      const unpaid = x.invoices.filter((i) => i.outstanding > 0), paid = x.invoices.filter((i) => i.outstanding === 0).slice(-3).reverse();
+      const invRow = (i) => `<button type="button" class="row" data-inv="${esc(i.key)}"><span class="ic">🧾</span><span class="mid"><span class="t">Vence ${esc(shortDate(i.dueDate))} ${invPill(i.status)}</span><span class="s">Fecha ${esc(shortDate(i.closingDate))} · ${i.charges.length} ${i.charges.length === 1 ? 'compra' : 'compras'}</span></span><span class="amt num">${esc(fm(i.outstanding > 0 ? i.outstanding : i.total))}${i.paid > 0 && i.outstanding > 0 ? `<small>de ${esc(fm(i.total))}</small>` : ''}</span></button>`;
+      $('.body', layer).innerHTML = `<div class="card hero"><div class="lbl">Limite disponível</div><div class="big num ${x.available < 0 ? 'red' : ''}">${esc(fm(x.available))}</div>
+        <div class="track" style="margin:4px 0 12px"><div class="fill" style="width:${Math.round(x.usedPct * 100)}%"></div></div>
+        <div class="sub"><span>Usado<br><b class="num">${esc(fm(x.used))}</b></span><span>Limite<br><b class="num">${esc(fm(c.limit))}</b></span></div></div>
+        ${c.archived ? '<div class="banner warn"><span>🗄️</span><div>Cartão arquivado: não aceita novas compras.</div></div>' : ''}
+        <div class="two" style="margin-bottom:6px">${c.archived ? '' : '<button type="button" class="btn primary" data-newbuy>＋ Nova compra</button>'}<button type="button" class="btn" data-editcard>✏️ Editar cartão</button></div>
+        <div class="section-t">Faturas a pagar</div>
+        ${unpaid.length ? `<div class="list">${unpaid.map(invRow).join('')}</div>` : '<div class="empty"><span class="e">🎉</span>Nenhuma fatura em aberto.</div>'}
+        ${paid.length ? `<div class="section-t">Pagas recentemente</div><div class="list">${paid.map(invRow).join('')}</div>` : ''}
+        <p class="note">Fecha dia ${c.closingDay} e vence dia ${c.dueDay}. Compra feita até o fechamento entra na fatura do mês; depois, na seguinte. A fatura atual (vence ${esc(shortDate(x.current.dueDate))}) está em ${esc(fm(x.current.total))}.</p>`;
+    });
+    layer.addEventListener('click', (e) => {
+      const r = e.target.closest('[data-inv]');
+      if (r) openInvoice(id, r.dataset.inv);
+      else if (e.target.closest('[data-newbuy]')) openMovementForm({ prefill: { type: 'card', cardId: id } });
+      else if (e.target.closest('[data-editcard]')) openCardEditor(id);
+    });
+  }
+
+  function openInvoice(cardId, key) {
+    if (!L.getCard(S, cardId)) return;
+    const layer = sheet({ title: 'Fatura', body: '', full: true, foot: '<button type="button" class="btn primary" id="inv-pay">Pagar fatura</button>' });
+    const findInv = () => L.cardInvoices(S, cardId, L.todayStr()).find((i) => i.key === key);
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const c = L.getCard(S, cardId);
+      if (!c) { closeLayer(layer); return; }
+      $('.head h3', layer).textContent = 'Fatura ' + c.name;
+      const pay = $('#inv-pay', layer), inv = findInv();
+      if (!inv) { $('.body', layer).innerHTML = '<div class="empty"><span class="e">🧾</span>Esta fatura está vazia.</div>'; pay.classList.add('hidden'); return; }
+      const planned = inv.payments.find((p) => p.status === 'planned');
+      const donePays = inv.payments.filter((p) => p.status === 'done').sort((a, b) => b.date.localeCompare(a.date));
+      pay.classList.toggle('hidden', !planned);
+      if (planned) pay.textContent = `Pagar fatura · ${fm(planned.amount)}`;
+      $('.body', layer).innerHTML = `<div class="card hero"><div class="lbl">Vence em ${esc(fullDate(inv.dueDate))} ${invPill(inv.status)}</div>
+        <div class="big num">${esc(fm(inv.outstanding > 0 ? inv.outstanding : inv.total))}</div>
+        <div class="sub"><span>Fecha em<br><b>${esc(fullDate(inv.closingDate))}</b></span><span>Total<br><b class="num">${esc(fm(inv.total))}</b></span><span>Pago<br><b class="num green">${esc(fm(inv.paid))}</b></span></div></div>
+        ${inv.status === 'open' ? '<p class="note">Fatura aberta: ainda recebe compras até o fechamento.</p>' : ''}
+        <div class="section-t">Compras (${inv.charges.length})</div>
+        ${inv.charges.length ? `<div class="list">${inv.charges.map((m) => movRow(m, { showDate: true })).join('')}</div>` : '<div class="empty">Sem compras nesta fatura.</div>'}
+        ${donePays.length ? `<div class="section-t">Pagamentos</div><div class="list">${donePays.map((p) => `<div class="row"><span class="ic">✅</span><span class="mid"><span class="t">Pago em ${esc(fullDate(p.date))}</span><span class="s">${esc(accNameOf(p))}</span></span><span class="amt num green">${esc(fm(p.amount))}</span><button type="button" class="btn sm" data-undopay="${esc(p.id)}" style="margin-left:6px">Cancelar</button></div>`).join('')}</div>` : ''}`;
+    });
+    $('#inv-pay', layer).addEventListener('click', () => {
+      const inv = findInv(), planned = inv && inv.payments.find((p) => p.status === 'planned');
+      if (planned) openMarkDone(planned.id);
+    });
+    layer.addEventListener('click', async (e) => {
+      const u = e.target.closest('[data-undopay]');
+      if (!u) return;
+      const ok = await ask({ title: 'Cancelar este pagamento?', text: 'O valor volta para a conta e a fatura volta a ficar em aberto.', ok: 'Cancelar pagamento', danger: true, cancel: 'Voltar' });
+      if (!ok) return;
+      const pid = u.dataset.undopay;
+      L.deleteMovement(S, pid); commit();
+      toast('Pagamento cancelado', { action: 'Desfazer', onAction: () => { L.restoreMovement(S, pid); commit(); } });
+    });
+  }
+
+  function openPurchase(pid) {
+    const list = L.purchaseMovements(S, pid).filter((m) => !m.deletedAt);
+    if (!list.length) return;
+    const m0 = list[0], last = list[list.length - 1], card = L.getCard(S, m0.cardId);
+    const total = list.reduce((t, m) => t + m.amount, 0);
+    const cats = S.categories.filter((c) => c.kind === 'out' || c.kind === 'both');
+    const body = `<div class="card" style="margin-bottom:14px"><div class="muted" style="font-size:13px">💳 ${esc(card ? card.name : 'Cartão')} · comprado em ${esc(fullDate(m0.date))}</div>
+      <div class="num purple" style="font-size:28px;font-weight:760;margin:4px 0">${esc(fm(total))}</div>
+      <div class="note" style="margin:0">${list.length > 1 ? `${list.length}x de ${esc(fm(last.amount))}${m0.amount !== last.amount ? ` (a 1ª de ${esc(fm(m0.amount))})` : ''} · última parcela em ${esc(fullDate(last.date))}` : 'À vista, em uma só fatura'}</div></div>
+      <div class="field"><label for="p-desc">Descrição</label><input class="inp" id="p-desc" maxlength="70" value="${esc(m0.baseDesc || m0.desc)}"></div>
+      <div class="field"><label for="p-cat">Categoria</label><select class="inp" id="p-cat">${cats.map((c) => `<option value="${esc(c.id)}" ${c.id === m0.categoryId ? 'selected' : ''}>${c.emoji} ${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="p-note">Observações</label><textarea class="inp" id="p-note" rows="2" maxlength="300">${esc(m0.note || '')}</textarea></div>
+      <p class="note">Para mudar valor, data ou número de parcelas, exclua a compra e lance de novo.</p><p class="err" id="err" role="alert"></p>`;
+    const layer = sheet({ title: 'Compra no cartão', body, foot: '<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button><button type="button" class="btn primary" id="save">Salvar</button>' });
+    $('#save', layer).onclick = () => {
+      try {
+        L.updatePurchase(S, pid, { desc: $('#p-desc', layer).value, categoryId: $('#p-cat', layer).value, note: $('#p-note', layer).value });
+        commit(); closeLayer(layer); toast('Compra atualizada');
+      } catch (e) { if (e instanceof L.FinError) $('#err', layer).textContent = e.message; else throw e; }
+    };
+    $('#del', layer).onclick = async () => {
+      const ok = await ask({ title: 'Excluir esta compra?', text: `${m0.baseDesc || m0.desc} · ${fm(total)}${list.length > 1 ? ` em ${list.length} parcelas` : ''}. As parcelas saem das faturas. Você poderá desfazer logo depois.`, ok: 'Excluir', danger: true });
+      if (!ok) return;
+      L.deletePurchase(S, pid); commit(); closeLayer(layer);
+      toast('Compra excluída', { action: 'Desfazer', onAction: () => { L.restorePurchase(S, pid); commit(); } });
+    };
+  }
+
+  function openCardEditor(id, done) {
+    const c = id ? L.getCard(S, id) : null;
+    if (id && !c) return;
+    const act = L.activeAccounts(S);
+    const accSel = c ? c.accountId : (act.find((a) => a.id === S.settings.lastAccountId) || act[0]).id;
+    const body = `<div class="field"><label for="k-name">Nome do cartão</label><input class="inp" id="k-name" maxlength="30" placeholder="Ex.: Nubank" value="${esc(c ? c.name : '')}"></div>
+      <div class="field"><label for="k-limit">Limite total (R$)</label><input class="inp" id="k-limit" inputmode="decimal" placeholder="0,00" value="${c ? esc(L.plainMoney(c.limit)) : ''}"></div>
+      <div class="two"><div class="field"><label for="k-close">Fecha no dia</label><input class="inp" id="k-close" inputmode="numeric" maxlength="2" placeholder="1 a 31" value="${c ? c.closingDay : ''}"></div>
+      <div class="field"><label for="k-due">Vence no dia</label><input class="inp" id="k-due" inputmode="numeric" maxlength="2" placeholder="1 a 31" value="${c ? c.dueDay : ''}"></div></div>
+      <div class="hint" style="margin:-6px 0 14px">Compras até o dia do fechamento entram na fatura do mês; as depois, na seguinte. Veja os dois dias no app do seu banco.</div>
+      <div class="field"><label for="k-acc">Conta de onde a fatura é paga</label><select class="inp" id="k-acc">${S.accounts.filter((a) => !a.archived || (c && a.id === c.accountId)).map((a) => `<option value="${esc(a.id)}" ${a.id === accSel ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>
+      ${c ? '<p class="note">Mudar o fechamento ou o vencimento vale para todas as faturas, inclusive as já lançadas.</p>' : ''}<p class="err" id="err" role="alert"></p>`;
+    const foot = (c ? `<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button><button type="button" class="btn" id="arch" style="flex:0 0 auto">${c.archived ? 'Reativar' : 'Arquivar'}</button>` : '') + '<button type="button" class="btn primary" id="save">Salvar</button>';
+    const layer = sheet({ title: c ? 'Editar cartão' : 'Novo cartão', body, foot });
+    const q = (x) => $(x, layer), setErr = (t) => { q('#err').textContent = t || ''; };
+    layer.addEventListener('input', (e) => {
+      const i = e.target.id;
+      if (i === 'k-limit') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; }
+      else if (i === 'k-close' || i === 'k-due') { const v = e.target.value.replace(/\D/g, '').slice(0, 2); if (v !== e.target.value) e.target.value = v; }
+    });
+    q('#save').onclick = () => {
+      const limit = L.parseMoney(q('#k-limit').value);
+      if (limit == null || limit <= 0) { setErr('Informe o limite do cartão. Ex.: 2500'); q('#k-limit').focus(); return; }
+      const input = { name: q('#k-name').value, limit, closingDay: parseInt(q('#k-close').value, 10), dueDay: parseInt(q('#k-due').value, 10), accountId: q('#k-acc').value };
+      try {
+        if (c) L.updateCard(S, c.id, input); else L.addCard(S, input);
+        commit(); closeLayer(layer); done && done();
+        toast(c ? 'Cartão atualizado' : 'Cartão criado. Agora é só lançar as compras pelo botão +.');
+      } catch (er) { if (er instanceof L.FinError) setErr(er.message); else { console.error(er); setErr('Erro inesperado: ' + er.message); } }
+    };
+    if (c) {
+      q('#arch').onclick = () => {
+        try { L.setCardArchived(S, c.id, !c.archived); commit(); closeLayer(layer); done && done(); }
+        catch (er) { if (er instanceof L.FinError) setErr(er.message); else throw er; }
+      };
+      q('#del').onclick = async () => {
+        const ok = await ask({ title: `Excluir “${c.name}”?`, text: 'Só é possível excluir um cartão sem compras nem pagamentos no histórico. Caso contrário, arquive.', ok: 'Excluir', danger: true });
+        if (!ok) return;
+        try { L.deleteCard(S, c.id); commit(); closeLayer(layer); done && done(); toast('Cartão excluído'); }
+        catch (er) { if (er instanceof L.FinError) setErr(er.message); else throw er; }
+      };
+    }
+  }
+
+  // ----- dívidas -----
+  function openDebts() {
+    const layer = sheet({ title: 'Dívidas e parcelas', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const list = S.debts.map((d) => L.debtStats(S, d.id));
+      const open = list.filter((d) => !d.finished), fin = list.filter((d) => d.finished);
+      const rem = list.reduce((t, d) => t + d.remainingAmount, 0), paid = list.reduce((t, d) => t + d.paidAmount, 0);
+      const row = (d) => `<button type="button" class="row" data-debt="${esc(d.debt.id)}"><span class="ic">🧾</span><span class="mid"><span class="t">${esc(d.debt.name)}</span><span class="s">${esc(d.debt.creditor ? d.debt.creditor + ' · ' : '')}${d.paidCount}/${d.total} pagas</span><span class="track" style="display:block;height:5px;margin-top:6px"><span class="fill" style="display:block;width:${Math.round(d.progress * 100)}%"></span></span></span><span class="amt num ${d.finished ? 'green' : ''}">${d.finished ? 'Quitada' : esc(fm(d.remainingAmount)) + '<small>faltam</small>'}</span></button>`;
+      $('.body', layer).innerHTML = `${list.length ? `<div class="card"><div class="kv"><span class="muted">Falta pagar</span><b class="num purple">${esc(fm(rem))}</b></div><div class="kv"><span class="muted">Já pago</span><b class="num green">${esc(fm(paid))}</b></div></div>` : ''}
+        <button type="button" class="btn primary" data-newdebt style="width:100%;margin-bottom:14px">＋ Nova dívida</button>
+        ${open.length ? `<div class="list">${open.map(row).join('')}</div>` : list.length ? '' : '<div class="empty"><span class="e">🧾</span>Cadastre o que você deve em parcelas: empréstimos, acordos, o conserto do carro…</div>'}
+        ${fin.length ? `<div class="section-t">Quitadas</div><div class="list">${fin.map(row).join('')}</div>` : ''}
+        <p class="note">As parcelas que faltam já aparecem nos meses certos em <b>Planejar</b>. Ao pagar uma (✓), o controle atualiza sozinho.</p>`;
+    });
+    layer.addEventListener('click', (e) => {
+      const r = e.target.closest('[data-debt]');
+      if (r) openDebt(r.dataset.debt);
+      else if (e.target.closest('[data-newdebt]')) openDebtEditor(null);
+    });
+  }
+
+  function openDebt(id) {
+    if (!L.getDebt(S, id)) return;
+    const layer = sheet({ title: 'Dívida', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      if (!L.getDebt(S, id)) { closeLayer(layer); return; }
+      const st = L.debtStats(S, id), d = st.debt, today = L.todayStr();
+      $('.head h3', layer).textContent = d.name;
+      $('.body', layer).innerHTML = `<div class="card hero"><div class="lbl">${st.finished ? 'Dívida quitada 🎉' : 'Falta pagar'}</div><div class="big num ${st.finished ? 'green' : ''}">${esc(fm(st.remainingAmount))}</div>
+        <div class="track" style="margin:4px 0 12px"><div class="fill" style="width:${Math.round(st.progress * 100)}%"></div></div>
+        <div class="sub"><span>${st.paidCount} de ${st.total} parcelas pagas<br><b class="num green">${esc(fm(st.paidAmount))}</b></span><span>Valor total<br><b class="num">${esc(fm(st.totalAmount))}</b></span></div></div>
+        <div class="card">${d.creditor ? `<div class="kv"><span class="muted">Credor</span><b>${esc(d.creditor)}</b></div>` : ''}
+          <div class="kv"><span class="muted">Valor da parcela</span><b class="num">${esc(fm(d.installment))}</b></div>
+          <div class="kv"><span class="muted">Parcelas restantes</span><b>${st.remainingCount}</b></div>
+          ${st.next ? `<div class="kv"><span class="muted">Próximo vencimento</span><b>${esc(fullDate(st.next.date))}</b></div>` : ''}
+          ${st.endDate ? `<div class="kv"><span class="muted">Previsão de término</span><b>${esc(cap(L.monthLabel(L.ymOf(st.endDate))))}</b></div>` : ''}</div>
+        <button type="button" class="btn" data-editdebt style="width:100%;margin-bottom:6px">✏️ Editar dívida</button>
+        ${st.planned.length ? `<div class="day"><span>Próximas parcelas (${st.planned.length})</span></div><div class="list">${st.planned.map((m) => pendRow(m, today)).join('')}</div>` : ''}
+        ${st.done.length ? `<div class="day"><span>Pagas pelo app (${st.done.length})</span></div><div class="list">${st.done.map((m) => movRow(m, { showDate: true })).join('')}</div>` : ''}
+        ${d.paidBefore ? `<p class="note">${d.paidBefore} ${d.paidBefore === 1 ? 'parcela já estava paga' : 'parcelas já estavam pagas'} antes de você cadastrar.</p>` : ''}`;
+    });
+    layer.addEventListener('click', (e) => { if (e.target.closest('[data-editdebt]')) openDebtEditor(id); });
+  }
+
+  function openDebtEditor(id) {
+    const d = id ? L.getDebt(S, id) : null;
+    if (id && !d) return;
+    const today = L.todayStr(), act = L.activeAccounts(S);
+    const accSel = d ? d.accountId : (act.find((a) => a.id === S.settings.lastAccountId) || act[0]).id;
+    const doneN = d ? L.debtStats(S, d.id).done.length : 0;
+    const body = `<div class="field"><label for="db-name">Nome da dívida</label><input class="inp" id="db-name" maxlength="40" placeholder="Ex.: Embreagem do carro" value="${esc(d ? d.name : '')}"></div>
+      <div class="field"><label for="db-cred">Credor (opcional)</label><input class="inp" id="db-cred" maxlength="40" placeholder="Ex.: Mãe" value="${esc(d ? d.creditor : '')}"></div>
+      <div class="two"><div class="field"><label for="db-inst">Valor da parcela (R$)</label><input class="inp" id="db-inst" inputmode="decimal" placeholder="0,00" value="${d ? esc(L.plainMoney(d.installment)) : ''}"></div>
+      <div class="field"><label for="db-total">Total de parcelas</label><input class="inp" id="db-total" inputmode="numeric" maxlength="3" placeholder="Ex.: 8" value="${d ? d.total : ''}"></div></div>
+      ${d ? '' : `<div class="two"><div class="field"><label for="db-paid">Já pagas</label><input class="inp" id="db-paid" inputmode="numeric" maxlength="3" placeholder="0" value="0"></div>
+      <div class="field"><label for="db-due">Próximo vencimento</label><input type="date" class="inp" id="db-due" value="${esc(today)}"></div></div>`}
+      <div class="field"><label for="db-acc">Pagar com a conta</label><select class="inp" id="db-acc">${S.accounts.filter((a) => !a.archived || (d && a.id === d.accountId)).map((a) => `<option value="${esc(a.id)}" ${a.id === accSel ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="db-cat">Categoria</label><select class="inp" id="db-cat">${S.categories.filter((c) => c.kind === 'out' || c.kind === 'both').map((c) => `<option value="${esc(c.id)}" ${c.id === (d ? d.categoryId : 'cat-dividas') ? 'selected' : ''}>${c.emoji} ${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="note" id="db-sum" style="margin-bottom:10px"></div>
+      ${d ? '<p class="note">Mudanças valem só para as parcelas ainda não pagas. O que já foi pago continua como está.</p>' : '<p class="note">As parcelas que faltam são criadas já nos meses certos, uma por mês, no mesmo dia do vencimento.</p>'}
+      <p class="err" id="err" role="alert"></p>`;
+    const foot = (d ? '<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button>' : '') + '<button type="button" class="btn primary" id="save">Salvar</button>';
+    const layer = sheet({ title: d ? 'Editar dívida' : 'Nova dívida', body, foot });
+    const q = (x) => $(x, layer), setErr = (t) => { q('#err').textContent = t || ''; };
+    const sum = () => {
+      const inst = L.parseMoney(q('#db-inst').value), tot = parseInt(q('#db-total').value, 10);
+      const paid = d ? d.paidBefore + doneN : parseInt(q('#db-paid').value, 10) || 0;
+      const el = q('#db-sum');
+      if (inst > 0 && tot > 0) { const rest = Math.max(0, tot - paid); el.innerHTML = `Total <b>${esc(fm(inst * tot))}</b> · faltam <b>${rest}</b> ${rest === 1 ? 'parcela' : 'parcelas'} = <b>${esc(fm(inst * rest))}</b>`; } else el.textContent = '';
+    };
+    layer.addEventListener('input', (e) => {
+      const i = e.target.id;
+      if (i === 'db-inst') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; }
+      else if (i === 'db-total' || i === 'db-paid') { const v = e.target.value.replace(/\D/g, '').slice(0, 3); if (v !== e.target.value) e.target.value = v; }
+      sum();
+    });
+    sum();
+    q('#save').onclick = () => {
+      const inst = L.parseMoney(q('#db-inst').value);
+      if (inst == null || inst <= 0) { setErr('Informe o valor da parcela. Ex.: 170'); q('#db-inst').focus(); return; }
+      const input = {
+        name: q('#db-name').value, creditor: q('#db-cred').value, installment: inst, total: parseInt(q('#db-total').value, 10),
+        paidBefore: d ? undefined : parseInt(q('#db-paid').value, 10) || 0, firstDue: d ? undefined : q('#db-due').value,
+        accountId: q('#db-acc').value, categoryId: q('#db-cat').value,
+      };
+      try {
+        if (d) L.updateDebt(S, d.id, input); else L.addDebt(S, input);
+        commit(); closeLayer(layer);
+        toast(d ? 'Dívida atualizada' : 'Dívida criada. As parcelas que faltam já estão em Planejar.');
+      } catch (er) { if (er instanceof L.FinError) setErr(er.message); else { console.error(er); setErr('Erro inesperado: ' + er.message); } }
+    };
+    if (d) q('#del').onclick = async () => {
+      const ok = await ask({ title: `Excluir “${d.name}”?`, text: 'As parcelas ainda não pagas serão removidas. O que você já pagou continua no histórico.', ok: 'Excluir', danger: true });
+      if (!ok) return;
+      L.deleteDebt(S, d.id); commit(); closeLayer(layer); toast('Dívida excluída');
+    };
+  }
+
   // ---------- backup, exportação, histórico ----------
   async function doBackup() {
     const name = `meu-dinheiro-backup-${L.todayStr()}.json`;
@@ -932,7 +1287,7 @@
   function openAbout() {
     const body = `<div class="card"><h2>Seus dados</h2><p class="note" style="margin:0">Tudo o que você lança fica guardado <b>dentro deste celular</b>, no próprio navegador. Nada é enviado para a internet e ninguém mais enxerga seus valores — nem quem tiver o link do site.</p></div>
       <div class="card"><h2>Instalar no iPhone</h2><ol class="note" style="margin:0;padding-left:20px"><li>Abra o site no <b>Safari</b>.</li><li>Toque no botão <b>Compartilhar</b> (quadrado com seta).</li><li>Escolha <b>Adicionar à Tela de Início</b>.</li><li>Abra pelo ícone novo. Funciona até sem internet.</li></ol></div>
-      <div class="card"><h2>Como as contas fecham</h2><ul class="note" style="margin:0;padding-left:20px"><li><b>Previsto</b> não mexe no saldo. Só vira dinheiro de verdade quando você confirma.</li><li><b>Transferência</b> entre suas contas não conta como renda nem gasto.</li><li><b>Despesas fixas</b> geram previsões dos próximos meses sozinhas. Mudar o valor da fixa só vale daqui para frente; o que já foi pago não muda.</li><li>Marcar como pago <b>não cria outro lançamento</b>: o mesmo registro muda de previsto para pago.</li><li>“Livre após contas” = saldo de hoje − tudo que está previsto para pagar até o fim do mês (inclusive atrasadas).</li></ul></div>
+      <div class="card"><h2>Como as contas fecham</h2><ul class="note" style="margin:0;padding-left:20px"><li><b>Previsto</b> não mexe no saldo. Só vira dinheiro de verdade quando você confirma.</li><li><b>Transferência</b> entre suas contas não conta como renda nem gasto.</li><li><b>Despesas fixas</b> geram previsões dos próximos meses sozinhas. Mudar o valor da fixa só vale daqui para frente; o que já foi pago não muda.</li><li><b>Cartão de crédito:</b> a compra é gasto no dia em que você faz, mas só a <b>fatura</b> tira dinheiro da conta. Pagar a fatura não conta como gasto de novo.</li><li><b>Dívidas:</b> as parcelas que faltam já aparecem nos meses certos. Ao pagar uma, o controle atualiza sozinho.</li><li>Marcar como pago <b>não cria outro lançamento</b>: o mesmo registro muda de previsto para pago.</li><li>“Livre após contas” = saldo de hoje − tudo que está previsto para pagar até o fim do mês (inclusive atrasadas).</li></ul></div>
       <div class="kv"><span class="muted">Versão</span><b>${VERSION}</b></div>
       <div class="kv"><span class="muted">Armazenamento protegido</span><b>${DB.persisted === true ? 'sim' : DB.persisted === false ? 'não garantido' : 'indisponível'}</b></div>`;
     sheet({ title: 'Como funciona', body, full: true });
@@ -978,6 +1333,9 @@
     else if (a === 'pend') { UI.tab = 'plan'; UI.planMode = 'pend'; render(true); }
     else if (a === 'planmode') { UI.planMode = b.dataset.v; render(); }
     else if (a === 'm-rules') openRules();
+    else if (a === 'm-cards') openCards();
+    else if (a === 'm-debts') openDebts();
+    else if (a === 'open-card') openCard(b.dataset.id);
     else if (a === 'm-accounts') openAccounts();
     else if (a === 'm-cats') openCategories();
     else if (a === 'm-backup') openBackup();

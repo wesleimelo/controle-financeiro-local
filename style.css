@@ -229,3 +229,23 @@ input[type=date].inp { min-width: 0; }
 .top.stack { flex-direction: column; align-items: stretch; gap: 6px; }
 .top.stack .month-nav { justify-content: space-between; }
 .top.stack .month-nav .lbl { flex: 1; font-size: 17px; }
+
+/* Fase 3: cartões e dívidas */
+.track { height: 8px; border-radius: 4px; background: var(--card2); overflow: hidden; }
+.fill { height: 100%; border-radius: 4px; background: var(--grad); }
+.rowline { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+button.cardbtn { display: block; width: 100%; text-align: left; color: inherit; }
+button.cardbtn:active { background: var(--card2); }
+.cardbtn .track { margin: 10px 0; }
+.cardbtn .note { font-size: 13px; color: var(--muted); }
+.seg4 { grid-template-columns: repeat(4, 1fr); }
+.seg4 button { font-size: 14px; padding: 10px 2px; }
+.seg button.on.cc { background: rgba(155, 114, 255, .24); color: #e2d6ff; }
+.amount-wrap.cc input { color: var(--purple); }
+.chip.on.cc { background: rgba(155, 114, 255, .18); border-color: var(--purple); }
+.pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(155, 114, 255, .18); color: var(--purple); margin-left: 6px; vertical-align: 2px; font-weight: 600; }
+.pill.late, .row .pill.late { background: rgba(251, 113, 133, .18); color: var(--red); }
+.pill.ok, .row .pill.ok { background: rgba(52, 211, 153, .16); color: var(--green); }
+.pill.warn, .row .pill.warn { background: rgba(251, 191, 36, .16); color: var(--amber); }
+.pill.info, .row .pill.info { background: rgba(79, 140, 255, .18); color: var(--blue); }
+.row .btn.sm { padding: 7px 11px; font-size: 13px; }
