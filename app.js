@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const L = FinLogic;
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -96,6 +96,7 @@
     if (!layers.length) document.body.style.overflow = '';
     setTimeout(() => layer.remove(), 230);
   }
+  const closeAllLayers = () => layers.slice().forEach(closeLayer);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && layers.length) { const top = layers[layers.length - 1]; if (top.dataset.locked !== '1') closeLayer(top); } });
 
   function sheet({ title, body, foot = '', full = false, locked = false }) {
@@ -266,8 +267,8 @@
     if (soon.length) { const tot = soon.reduce((t, a) => t + a.movement.amount, 0); al.push(`<button type="button" class="alert warn" data-act="pend"><span class="ico">⏰</span><span class="t"><b>${soon.length} ${soon.length > 1 ? 'contas vencem' : 'conta vence'} em até 3 dias</b>${esc(soon.map((a) => a.movement.desc).slice(0, 2).join(', '))}${soon.length > 2 ? '…' : ''} · ${esc(fm(tot))}</span><span class="go">ver ›</span></button>`); }
     const lateIn = L.alerts(S, today, 0).filter((a) => a.kind === 'overdue' && a.movement.type === 'in');
     if (lateIn.length) al.push(`<button type="button" class="alert info" data-act="pend"><span class="ico">📥</span><span class="t"><b>${lateIn.length} ${lateIn.length > 1 ? 'recebimentos previstos' : 'recebimento previsto'} sem confirmação</b>Só entra no saldo quando você confirmar</span><span class="go">ver ›</span></button>`);
-    if (isCur && sm.canSpend < 0) al.push(`<div class="alert bad"><span class="ico">⚠️</span><span class="t"><b>As contas do mês passam do seu saldo</b>Faltam ${esc(fm(-sm.canSpend))} para cobrir o que está previsto</span></div>`);
     h += al.join('');
+    if (isCur) h += insightsHtml(today);
 
     // atalhos
     UI.shortcuts = L.topShortcuts(S, 6, today);
@@ -286,6 +287,7 @@
       <div class="card stat"><div class="k"><i class="dot" style="background:var(--blue)"></i>A receber</div><div class="v num blue">${esc(fm(sm.toReceive))}</div><div class="d">previsto, ainda não entrou</div></div></div>`;
 
     h += homeCardsDebts(today);
+    h += homeGoals(today);
 
     const evo = L.balanceEvolution(S, ym, today);
     if (evo.length > 1) h += `<div class="card"><h2>Evolução do saldo</h2>${lineChart(evo)}<div class="legend"><span>dia 1</span><span style="margin-left:auto">${isCur ? 'hoje' : 'fim do mês'}: <b class="num" style="color:var(--text)">${esc(fm(evo[evo.length - 1].balance))}</b></span></div></div>`;
@@ -362,6 +364,8 @@
         ${item('🔁', 'Despesas fixas', S.recurring.length ? `${L.recurringTotals(S).count} ativas · ${fm(L.recurringTotals(S).out)} por mês` : 'Internet, faculdade, assinaturas…', 'm-rules')}
         ${item('💳', 'Cartões de crédito', L.activeCards(S).length ? `${L.activeCards(S).length} ${L.activeCards(S).length === 1 ? 'cartão' : 'cartões'} · usado ${fm(L.committedInstallments(S).card)}` : 'Faturas, limite e compras parceladas', 'm-cards')}
         ${item('🧾', 'Dívidas e parcelas', S.debts.length ? `${S.debts.length} ${S.debts.length === 1 ? 'dívida' : 'dívidas'} · faltam ${fm(L.committedInstallments(S).debts)}` : 'Embreagem, empréstimos, acordos…', 'm-debts')}
+        ${item('🎯', 'Metas', (S.goals || []).length ? `${L.goalsTotals(S).count} ${L.goalsTotals(S).count === 1 ? 'meta' : 'metas'} · guardado ${fm(L.goalsTotals(S).saved)}` : 'Reserva, viagem, moto, o que você quiser juntar', 'm-goals')}
+        ${item('📊', 'Relatórios', 'Resumo do período, PDF e Excel', 'm-reports')}
         ${item('🏷️', 'Categorias', `${S.categories.length} categorias`, 'm-cats')}
         ${item('💾', 'Backup e restauração', last ? 'Último backup: ' + dateTimeBR(last) : 'Nenhum backup feito ainda', 'm-backup')}
         ${item('📤', 'Exportar planilha (CSV)', 'Abre no Excel e no Planilhas', 'm-csv')}
@@ -416,10 +420,10 @@
       toAccountId: ed ? ed.toAccountId : null,
       status: ed ? ed.status : opts.planned ? 'planned' : 'done',
       statusTouched: !!(ed || opts.planned),
-      date: ed ? ed.date : L.todayStr(),
+      date: ed ? ed.date : (L.isValidDate(pre.date) ? pre.date : L.todayStr()),
       repeat: 1,
       cardId: (L.getCard(S, pre.cardId) && !L.getCard(S, pre.cardId).archived ? pre.cardId : (L.activeCards(S)[0] || {}).id) || null,
-      installments: 1,
+      installments: pre.installments > 1 ? pre.installments : 1,
     };
     if (F.method === 'Transferência') F.method = 'Pix';
     if (!F.toAccountId) F.toAccountId = (act.find((a) => a.id !== F.accountId) || {}).id || null;
@@ -431,6 +435,7 @@
     };
 
     const body = `<form id="mf" novalidate autocomplete="off">
+      ${ed ? '' : `<div class="quick"><input class="inp" id="f-quick" placeholder="⚡ Ou digite: gasolina 25 ontem" enterkeyhint="go" autocomplete="off" autocapitalize="none" aria-label="Digite o lançamento em uma linha"><button type="button" class="btn sm" id="q-go">Preencher</button></div><div class="hint" id="q-hint" style="margin:-4px 0 12px"></div>`}
       <div class="seg seg4" role="tablist" aria-label="Tipo"><button type="button" data-t="out" class="out">Saída</button><button type="button" data-t="in" class="in">Entrada</button><button type="button" data-t="transfer" class="transfer">Transf.</button><button type="button" data-t="card" class="cc">Cartão</button></div>
       <div class="amount-wrap" id="aw"><span>R$</span><input id="f-amount" inputmode="decimal" autocomplete="off" placeholder="0,00" aria-label="Valor" value="${ed ? esc(L.plainMoney(ed.amount)) : pre.amount ? esc(L.plainMoney(pre.amount)) : ''}"></div>
       <div class="field" id="fld-desc"><label for="f-desc">Descrição</label><input class="inp" id="f-desc" maxlength="80" autocomplete="off" autocapitalize="sentences" placeholder="Ex.: Gasolina" value="${esc(ed ? ed.desc : pre.desc || '')}"><div class="chips scroll" id="sugg" style="margin:8px -16px 0"></div></div>
@@ -520,6 +525,20 @@
       renderCats(); renderSugg(); renderAcc(); renderInst(); renderStatus(); renderMethods();
     }
     renderType();
+
+    if (!ed) {
+      const INST = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 18, 24, 36, 48];
+      const quickGo = () => {
+        const r = L.parseQuick(S, q('#f-quick').value, today);
+        if (!r.ok) { q('#q-hint').textContent = r.reason; return; }
+        const inst = Math.max(...INST.filter((n) => n <= r.installments));
+        closeLayer(layer);
+        openMovementForm({ planned: r.status === 'planned', prefill: { type: r.type, amount: r.amount, desc: r.desc, categoryId: r.categoryId, accountId: r.accountId, method: r.method, cardId: r.cardId, date: r.date, installments: inst } });
+        if (r.notes.length) toast(r.notes[0]);
+      };
+      q('#q-go').onclick = quickGo;
+      q('#f-quick').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); quickGo(); } });
+    }
 
     layer.addEventListener('click', (e) => {
       const t = e.target.closest('button'); if (!t) return;
@@ -1213,6 +1232,231 @@
     };
   }
 
+
+  // ---------- assistente: avisos ----------
+  const GO_LABEL = { plan: 'ver ›', card: 'abrir ›', goals: 'abrir ›', reports: 'ver ›', debts: 'abrir ›' };
+  const insightRow = (i) => `<button type="button" class="alert ${i.level === 'good' ? 'good' : i.level}" data-act="insight" data-go="${esc(i.go)}" data-ref="${esc(i.ref || '')}"><span class="ico">${esc(i.icon)}</span><span class="t"><b>${esc(i.title)}</b>${esc(i.text)}</span><span class="go">${GO_LABEL[i.go] || 'ver ›'}</span></button>`;
+  function insightsHtml(today) {
+    const list = L.insights(S, today);
+    if (!list.length) return '';
+    return list.slice(0, 3).map(insightRow).join('') + (list.length > 3 ? `<button type="button" class="link" data-act="insights" style="margin:0 4px 12px">Ver todos os avisos (${list.length})</button>` : '');
+  }
+  function goInsight(go, ref) {
+    if (go === 'plan') { UI.tab = 'plan'; UI.planMode = 'pend'; closeAllLayers(); render(true); }
+    else if (go === 'card') openCard(ref);
+    else if (go === 'goals') ref ? openGoal(ref) : openGoals();
+    else if (go === 'reports') openReports();
+    else if (go === 'debts') openDebts();
+  }
+  function openInsights() {
+    const layer = sheet({ title: 'Avisos do assistente', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const list = L.insights(S, L.todayStr());
+      $('.body', layer).innerHTML = list.length ? list.map(insightRow).join('') : '<div class="empty"><span class="e">✅</span>Nada para avisar agora. Está tudo em ordem.</div>';
+    });
+  }
+
+  // ---------- metas ----------
+  const goalLine = (st) => st.done ? 'Meta alcançada 🎉' : st.status === 'late' ? `Prazo passou · faltam ${fm(st.remaining)}` : st.status === 'ok' ? `Faltam ${fm(st.remaining)} · até ${esc(cap(L.monthLabel(L.ymOf(st.goal.deadline))))}` : `Faltam ${fm(st.remaining)} · sem prazo`;
+  function homeGoals() {
+    const gs = (S.goals || []).filter((g) => !g.archived).map((g) => L.goalStats(S, g.id, L.todayStr()));
+    if (!gs.length) return '';
+    const show = gs.filter((x) => !x.done).concat(gs.filter((x) => x.done)).slice(0, 3);
+    return '<div class="section-t">Metas</div>' + show.map((x) => `<button type="button" class="card cardbtn" data-act="open-goal" data-id="${esc(x.goal.id)}">
+      <div class="rowline"><b>${esc(x.goal.emoji)} ${esc(x.goal.name)}</b><span class="num ${x.done ? 'green' : 'purple'}">${esc(fm(x.saved))} <span class="muted">/ ${esc(fm(x.goal.target))}</span></span></div>
+      <div class="track"><div class="fill" style="width:${Math.round(x.progress * 100)}%"></div></div>
+      <div class="rowline note"><span>${goalLine(x)}</span><span>${x.status === 'ok' && x.needThisMonth > 0 ? `Guardar ${esc(fm(x.needThisMonth))} no mês` : ''}</span></div></button>`).join('');
+  }
+
+  function openGoals() {
+    const layer = sheet({ title: 'Metas', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      const list = (S.goals || []).map((g) => L.goalStats(S, g.id, L.todayStr()));
+      const open = list.filter((x) => !x.done), fin = list.filter((x) => x.done), tot = L.goalsTotals(S);
+      const row = (x) => `<button type="button" class="row" data-goal="${esc(x.goal.id)}"><span class="ic">${esc(x.goal.emoji)}</span><span class="mid"><span class="t">${esc(x.goal.name)}</span><span class="s">${goalLine(x)}</span><span class="track" style="display:block;height:5px;margin-top:6px"><span class="fill" style="display:block;width:${Math.round(x.progress * 100)}%"></span></span></span><span class="amt num ${x.done ? 'green' : ''}">${esc(fm(x.saved))}<small>de ${esc(fm(x.goal.target))}</small></span></button>`;
+      $('.body', layer).innerHTML = `${list.length ? `<div class="card"><div class="kv"><span class="muted">Total guardado nas metas</span><b class="num purple">${esc(fm(tot.saved))}</b></div></div>` : ''}
+        <button type="button" class="btn primary" data-newgoal style="width:100%;margin-bottom:14px">＋ Nova meta</button>
+        ${open.length ? `<div class="list">${open.map(row).join('')}</div>` : list.length ? '' : '<div class="empty"><span class="e">🎯</span>Crie uma meta: reserva de emergência, viagem, peça do carro… O app calcula quanto guardar por mês.</div>'}
+        ${fin.length ? `<div class="section-t">Alcançadas</div><div class="list">${fin.map(row).join('')}</div>` : ''}
+        <p class="note">O dinheiro guardado <b>continua nas suas contas</b>. A meta só reserva um valor para você não gastar sem querer, então guardar ou retirar não muda o saldo.</p>`;
+    });
+    layer.addEventListener('click', (e) => {
+      const r = e.target.closest('[data-goal]');
+      if (r) openGoal(r.dataset.goal);
+      else if (e.target.closest('[data-newgoal]')) openGoalEditor(null);
+    });
+  }
+
+  function openGoal(id) {
+    if (!L.getGoal(S, id)) return;
+    const layer = sheet({ title: 'Meta', body: '', full: true });
+    bindLive(layer, () => {
+      if (!layer.isConnected) return;
+      if (!L.getGoal(S, id)) { closeLayer(layer); return; }
+      const st = L.goalStats(S, id, L.todayStr()), g = st.goal;
+      $('.head h3', layer).textContent = `${g.emoji} ${g.name}`;
+      $('.body', layer).innerHTML = `<div class="card hero"><div class="lbl">${st.done ? 'Meta alcançada 🎉' : 'Guardado até agora'}</div><div class="big num ${st.done ? 'green' : ''}">${esc(fm(st.saved))}</div>
+        <div class="track" style="margin:4px 0 12px"><div class="fill" style="width:${Math.round(st.progress * 100)}%"></div></div>
+        <div class="sub"><span>Meta<br><b class="num">${esc(fm(g.target))}</b></span><span>Falta<br><b class="num">${esc(fm(st.remaining))}</b></span><span>Feito<br><b>${Math.round(st.progress * 100)}%</b></span></div></div>
+        <div class="two" style="margin-bottom:12px"><button type="button" class="btn primary" data-add>＋ Guardar</button><button type="button" class="btn" data-sub ${st.saved > 0 ? '' : 'disabled'}>− Retirar</button></div>
+        <div class="card">
+          ${g.deadline ? `<div class="kv"><span class="muted">Prazo</span><b>${esc(fullDate(g.deadline))}</b></div>` : '<div class="kv"><span class="muted">Prazo</span><b>sem prazo</b></div>'}
+          ${st.status === 'ok' ? `<div class="kv"><span class="muted">Guardar por mês</span><b class="num">${esc(fm(st.perMonth))}</b></div><div class="kv"><span class="muted">Ainda falta guardar neste mês</span><b class="num ${st.needThisMonth ? 'purple' : 'green'}">${st.needThisMonth ? esc(fm(st.needThisMonth)) : 'nada, já fez a sua parte'}</b></div>` : ''}
+          ${st.status === 'late' ? '<div class="kv"><span class="muted">Situação</span><b class="red">Prazo vencido</b></div>' : ''}
+          ${g.note ? `<div class="kv"><span class="muted">Observações</span><b>${esc(g.note)}</b></div>` : ''}</div>
+        <button type="button" class="btn" data-editgoal style="width:100%;margin-bottom:6px">✏️ Editar meta</button>
+        <div class="day"><span>Histórico (${st.contributions.length})</span></div>
+        ${st.contributions.length ? `<div class="list">${st.contributions.map((c) => `<div class="row"><span class="ic">${c.amount > 0 ? '⬆️' : '⬇️'}</span><span class="mid"><span class="t">${c.amount > 0 ? 'Guardou' : 'Retirou'}${c.note ? ' · ' + esc(c.note) : ''}</span><span class="s">${esc(fullDate(c.date))}</span></span><span class="amt num ${c.amount > 0 ? 'green' : 'red'}">${c.amount > 0 ? '+' : '−'}${esc(fm(Math.abs(c.amount)))}</span><button type="button" class="btn sm" data-delc="${esc(c.id)}" style="margin-left:6px" aria-label="Apagar">✕</button></div>`).join('')}</div>` : '<div class="empty">Nada guardado ainda. Toque em <b>＋ Guardar</b>.</div>'}`;
+    });
+    layer.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-add]')) openContribution(id, false);
+      else if (e.target.closest('[data-sub]')) openContribution(id, true);
+      else if (e.target.closest('[data-editgoal]')) openGoalEditor(id);
+      else {
+        const d = e.target.closest('[data-delc]'); if (!d) return;
+        try {
+          const c = L.removeContribution(S, id, d.dataset.delc); commit();
+          toast('Registro apagado', { action: 'Desfazer', onAction: () => { L.restoreContribution(S, id, c); commit(); } });
+        } catch (er) { if (er instanceof L.FinError) toast(er.message, { ms: 6000 }); else throw er; }
+      }
+    });
+  }
+
+  function openContribution(goalId, withdraw) {
+    const st = L.goalStats(S, goalId, L.todayStr()), g = st.goal;
+    const sug = !withdraw && st.status === 'ok' && st.needThisMonth > 0 ? st.needThisMonth : !withdraw && st.remaining > 0 && st.status !== 'ok' ? 0 : 0;
+    const body = `<p class="note" style="margin-top:0">${withdraw ? `Você tem ${esc(fm(st.saved))} guardado em “${esc(g.name)}”.` : `Meta “${esc(g.name)}” · faltam ${esc(fm(st.remaining))}.`} O saldo das suas contas não muda.</p>
+      <div class="amount-wrap ${withdraw ? 'out' : 'in'}"><span>R$</span><input id="c-amount" inputmode="decimal" autocomplete="off" placeholder="0,00" aria-label="Valor"></div>
+      ${sug ? `<div class="chips" style="margin-bottom:12px"><button type="button" class="chip" data-sug="${sug}">Sugerido do mês · ${esc(fm(sug))}</button></div>` : ''}
+      <div class="field"><label for="c-date">Data</label><input type="date" class="inp" id="c-date" value="${esc(L.todayStr())}"></div>
+      <div class="field"><label for="c-note">Observação (opcional)</label><input class="inp" id="c-note" maxlength="120" placeholder="${withdraw ? 'Ex.: usei no mecânico' : 'Ex.: sobra do mês'}"></div><p class="err" id="err" role="alert"></p>`;
+    const layer = sheet({ title: withdraw ? 'Retirar da meta' : 'Guardar na meta', body, foot: `<button type="button" class="btn primary" id="save">${withdraw ? 'Retirar' : 'Guardar'}</button>` });
+    const q = (x) => $(x, layer);
+    q('#c-amount').focus({ preventScroll: true });
+    layer.addEventListener('input', (e) => { if (e.target.id === 'c-amount') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; } });
+    layer.addEventListener('click', (e) => { const b = e.target.closest('[data-sug]'); if (b) q('#c-amount').value = L.plainMoney(Number(b.dataset.sug)); });
+    q('#save').onclick = () => {
+      const amount = L.parseMoney(q('#c-amount').value);
+      if (amount == null || amount <= 0) { q('#err').textContent = 'Informe o valor. Ex.: 200'; q('#c-amount').focus(); return; }
+      try {
+        const c = L.addContribution(S, goalId, { amount, withdraw, date: q('#c-date').value, note: q('#c-note').value });
+        commit(); closeLayer(layer);
+        const now = L.goalStats(S, goalId, L.todayStr());
+        toast(now.done && !withdraw ? 'Meta alcançada! 🎉' : withdraw ? `Retirou ${fm(amount)} da meta` : `Guardou ${fm(amount)}`, { action: 'Desfazer', onAction: () => { L.removeContribution(S, goalId, c.id); commit(); } });
+      } catch (er) { if (er instanceof L.FinError) q('#err').textContent = er.message; else throw er; }
+    };
+  }
+
+  function openGoalEditor(id) {
+    const g = id ? L.getGoal(S, id) : null;
+    if (id && !g) return;
+    const EMOJIS = ['🎯', '🛟', '✈️', '🏍️', '🚗', '🏠', '🎓', '💻', '🎁', '💍', '🔧', '🎮'];
+    let emoji = g ? g.emoji : '🎯';
+    const body = `<div class="field"><div class="lab">Ícone</div><div class="chips" id="g-em">${EMOJIS.map((e) => `<button type="button" class="chip ${e === emoji ? 'on' : ''}" data-em="${e}">${e}</button>`).join('')}</div></div>
+      <div class="field"><label for="g-name">Nome da meta</label><input class="inp" id="g-name" maxlength="40" placeholder="Ex.: Reserva de emergência" value="${esc(g ? g.name : '')}"></div>
+      <div class="field"><label for="g-target">Quanto quer juntar (R$)</label><input class="inp" id="g-target" inputmode="decimal" placeholder="0,00" value="${g ? esc(L.plainMoney(g.target)) : ''}"></div>
+      <div class="field"><label for="g-date">Até quando (opcional)</label><input type="date" class="inp" id="g-date" value="${esc(g && g.deadline ? g.deadline : '')}"><div class="hint">Com prazo, o app calcula quanto guardar por mês.</div></div>
+      <div class="field"><label for="g-note">Observações (opcional)</label><input class="inp" id="g-note" maxlength="300" value="${esc(g ? g.note : '')}"></div><p class="err" id="err" role="alert"></p>`;
+    const foot = (g ? '<button type="button" class="btn danger" id="del" style="flex:0 0 auto">Excluir</button>' : '') + '<button type="button" class="btn primary" id="save">Salvar</button>';
+    const layer = sheet({ title: g ? 'Editar meta' : 'Nova meta', body, foot });
+    const q = (x) => $(x, layer);
+    layer.addEventListener('click', (e) => { const b = e.target.closest('[data-em]'); if (!b) return; emoji = b.dataset.em; layer.querySelectorAll('[data-em]').forEach((x) => x.classList.toggle('on', x === b)); });
+    layer.addEventListener('input', (e) => { if (e.target.id === 'g-target') { const v = e.target.value.replace(/[^\d.,]/g, ''); if (v !== e.target.value) e.target.value = v; } });
+    q('#save').onclick = () => {
+      const target = L.parseMoney(q('#g-target').value);
+      if (target == null || target <= 0) { q('#err').textContent = 'Informe quanto quer juntar. Ex.: 5000'; q('#g-target').focus(); return; }
+      const input = { name: q('#g-name').value, target, deadline: q('#g-date').value || null, emoji, note: q('#g-note').value };
+      try {
+        if (g) L.updateGoal(S, g.id, input); else L.addGoal(S, input);
+        commit(); closeLayer(layer); toast(g ? 'Meta atualizada' : 'Meta criada. Toque em Guardar quando separar um valor.');
+      } catch (er) { if (er instanceof L.FinError) q('#err').textContent = er.message; else throw er; }
+    };
+    if (g) q('#del').onclick = async () => {
+      const ok = await ask({ title: `Excluir “${g.name}”?`, text: 'O histórico de valores guardados nessa meta também some. Seu saldo não muda. Você poderá desfazer logo depois.', ok: 'Excluir', danger: true });
+      if (!ok) return;
+      const removed = L.deleteGoal(S, g.id); commit(); closeAllLayers();
+      toast('Meta excluída', { action: 'Desfazer', onAction: () => { L.restoreGoal(S, removed); commit(); } });
+    };
+  }
+
+  // ---------- relatórios ----------
+  const REP_KEYS = [['month', 'Este mês'], ['last', 'Mês passado'], ['m3', '3 meses'], ['m6', '6 meses'], ['year', 'Este ano']];
+  function repRange(key) {
+    const cur = L.ymOf(L.todayStr());
+    if (key === 'last') { const p = L.addMonthsYM(cur, -1); return [p, p]; }
+    if (key === 'm3') return [L.addMonthsYM(cur, -2), cur];
+    if (key === 'm6') return [L.addMonthsYM(cur, -5), cur];
+    if (key === 'year') return [cur.slice(0, 4) + '-01', cur];
+    return [cur, cur];
+  }
+  const repLabel = (a, b) => (a === b ? cap(L.monthLabel(a)) : `${cap(L.monthLabel(a))} a ${cap(L.monthLabel(b))}`);
+  function openReports() {
+    let key = UI.repKey || 'month';
+    const layer = sheet({ title: 'Relatórios', body: '', full: true });
+    const hbars = (rows, n = 8) => rows.slice(0, n).map((c) => `<div class="hbar"><div class="h"><span>${c.emoji ? c.emoji + ' ' : ''}${esc(c.name)}</span><span class="num">${esc(fm(c.amount))} <span class="muted">· ${Math.round(c.pct * 100)}%</span></span></div><div class="track"><div class="fill" style="width:${Math.max(3, c.pct * 100)}%"></div></div></div>`).join('');
+    const draw = () => {
+      const [a, b] = repRange(key), r = L.reportData(S, a, b);
+      const empty = !r.received && !r.spent;
+      const delta = r.spentDelta == null ? '' : r.spentDelta === 0 ? 'Gasto igual ao período anterior.' : `Você gastou <b>${Math.round(Math.abs(r.spentDelta) * 100)}% ${r.spentDelta > 0 ? 'a mais' : 'a menos'}</b> que no período anterior (${esc(fm(r.prevSpent))}).`;
+      $('.body', layer).innerHTML = `<div class="chips scroll" style="margin:0 -16px 12px;padding:0 16px">${REP_KEYS.map(([k, t]) => `<button type="button" class="chip ${k === key ? 'on' : ''}" data-rk="${k}">${t}</button>`).join('')}</div>
+        <div class="card hero"><div class="lbl">${esc(repLabel(a, b))} · ${r.net >= 0 ? 'sobrou' : 'faltou'}</div><div class="big num ${r.net < 0 ? 'red' : 'green'}">${esc(fm(Math.abs(r.net)))}</div>
+          <div class="sub"><span>Recebido<br><b class="num green">${esc(fm(r.received))}</b></span><span>Gasto<br><b class="num red">${esc(fm(r.spent))}</b></span>${r.monthsCount > 1 ? `<span>Gasto/mês<br><b class="num">${esc(fm(r.avgSpent))}</b></span>` : ''}</div></div>
+        ${empty ? '<div class="empty"><span class="e">📭</span>Sem lançamentos pagos neste período.</div>' : `
+        ${delta ? `<p class="note" style="margin:0 4px 12px">${delta}</p>` : ''}
+        ${r.cardSpent ? `<p class="note" style="margin:0 4px 12px">💳 ${esc(fm(r.cardSpent))} do gasto foi no cartão de crédito (já incluído; pagar a fatura não conta de novo).</p>` : ''}
+        ${r.monthsCount > 1 ? `<div class="card"><h2>Mês a mês</h2>${barsChart(r.months, '')}</div>` : ''}
+        ${r.categories.length ? `<div class="card"><h2>Gastos por categoria</h2>${hbars(r.categories)}</div>` : ''}
+        ${r.incomeCategories.length ? `<div class="card"><h2>Entradas por categoria</h2>${hbars(r.incomeCategories)}</div>` : ''}
+        ${r.methods.length ? `<div class="card"><h2>Como você pagou</h2>${hbars(r.methods)}</div>` : ''}
+        ${r.top.length ? `<div class="day"><span>Maiores gastos</span></div><div class="list">${r.top.map((m) => movRow(m, { showDate: true })).join('')}</div>` : ''}`}
+        <div class="section-t">Exportar</div>
+        <button type="button" class="btn primary" data-rx="pdf" style="width:100%;margin-bottom:8px">📄 Salvar em PDF</button>
+        <button type="button" class="btn" data-rx="xlsx" style="width:100%;margin-bottom:8px">📊 Baixar Excel (.xlsx)</button>
+        <button type="button" class="btn" data-rx="csv" style="width:100%">📤 Baixar CSV</button>
+        <p class="note">PDF: na tela de impressão do iPhone, use <b>Compartilhar</b> (ou afaste dois dedos na pré-visualização) e escolha <b>Salvar em Arquivos</b>.</p><p class="err" id="err" role="alert"></p>`;
+    };
+    bindLive(layer, () => { if (layer.isConnected) draw(); });
+    layer.addEventListener('click', async (e) => {
+      const k = e.target.closest('[data-rk]');
+      if (k) { key = k.dataset.rk; UI.repKey = key; draw(); return; }
+      const x = e.target.closest('[data-rx]'); if (!x) return;
+      const [a, b] = repRange(key), tag = a === b ? a : `${a}_a_${b}`;
+      try {
+        if (x.dataset.rx === 'pdf') printReport(L.reportData(S, a, b));
+        else if (x.dataset.rx === 'xlsx') {
+          const res = await saveFile(`meu-dinheiro-${tag}.xlsx`, L.buildXlsx(L.exportSheets(S, a, b)), ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']);
+          if (res !== 'cancelled') toast('Planilha Excel pronta.');
+        } else {
+          const list = L.filterMovements(S, { from: a + '-01', to: L.lastDayOfMonth(b) }).reverse();
+          if (!list.length) { $('#err', layer).textContent = 'Não há lançamentos nesse período.'; return; }
+          const res = await saveFile(`meu-dinheiro-${tag}.csv`, '﻿' + L.toCSV(S, list), ['text/csv', 'text/plain']);
+          if (res !== 'cancelled') toast('Planilha exportada.');
+        }
+      } catch (er) { $('#err', layer).textContent = 'Não consegui exportar: ' + er.message; }
+    });
+  }
+
+  // PDF: monta uma página clara só para impressão e abre o "Imprimir" do aparelho (que salva em PDF)
+  function printReport(r) {
+    const old = document.getElementById('print-root'); if (old) old.remove();
+    const rows = (list) => list.map((c) => `<tr><td>${c.emoji ? esc(c.emoji) + ' ' : ''}${esc(c.name)}</td><td class="n">${esc(fm(c.amount))}</td><td class="n">${Math.round(c.pct * 100)}%</td></tr>`).join('');
+    const el = document.createElement('div');
+    el.id = 'print-root';
+    el.innerHTML = `<h1>Meu Dinheiro · Relatório</h1><p class="sub">${esc(repLabel(r.fromYm, r.toYm))} · gerado em ${esc(fullDate(L.todayStr()))}</p>
+      <table class="kpi"><tr><td>Recebido<b>${esc(fm(r.received))}</b></td><td>Gasto<b>${esc(fm(r.spent))}</b></td><td>${r.net >= 0 ? 'Sobrou' : 'Faltou'}<b>${esc(fm(Math.abs(r.net)))}</b></td>${r.monthsCount > 1 ? `<td>Gasto por mês<b>${esc(fm(r.avgSpent))}</b></td>` : ''}</tr></table>
+      ${r.cardSpent ? `<p class="sub">Gasto no cartão de crédito (já incluído no gasto): ${esc(fm(r.cardSpent))}</p>` : ''}
+      ${r.monthsCount > 1 ? `<h2>Mês a mês</h2><table><tr><th>Mês</th><th class="n">Entradas</th><th class="n">Saídas</th><th class="n">Saldo</th></tr>${r.months.map((m) => `<tr><td>${esc(cap(L.monthLabel(m.ym)))}</td><td class="n">${esc(fm(m.in))}</td><td class="n">${esc(fm(m.out))}</td><td class="n">${esc(fm(m.in - m.out))}</td></tr>`).join('')}</table>` : ''}
+      ${r.categories.length ? `<h2>Gastos por categoria</h2><table><tr><th>Categoria</th><th class="n">Valor</th><th class="n">%</th></tr>${rows(r.categories)}</table>` : ''}
+      ${r.incomeCategories.length ? `<h2>Entradas por categoria</h2><table><tr><th>Categoria</th><th class="n">Valor</th><th class="n">%</th></tr>${rows(r.incomeCategories)}</table>` : ''}
+      ${r.top.length ? `<h2>Maiores gastos</h2><table><tr><th>Data</th><th>Descrição</th><th class="n">Valor</th></tr>${r.top.map((m) => `<tr><td>${esc(fullDate(m.date))}</td><td>${esc(m.desc)}</td><td class="n">${esc(fm(m.amount))}</td></tr>`).join('')}</table>` : ''}`;
+    document.body.appendChild(el);
+    const clean = () => { el.remove(); window.removeEventListener('afterprint', clean); };
+    window.addEventListener('afterprint', clean);
+    setTimeout(() => { try { window.print(); } catch (e) { clean(); } }, 80);
+  }
+
   // ---------- backup, exportação, histórico ----------
   async function doBackup() {
     const name = `meu-dinheiro-backup-${L.todayStr()}.json`;
@@ -1287,7 +1531,7 @@
   function openAbout() {
     const body = `<div class="card"><h2>Seus dados</h2><p class="note" style="margin:0">Tudo o que você lança fica guardado <b>dentro deste celular</b>, no próprio navegador. Nada é enviado para a internet e ninguém mais enxerga seus valores — nem quem tiver o link do site.</p></div>
       <div class="card"><h2>Instalar no iPhone</h2><ol class="note" style="margin:0;padding-left:20px"><li>Abra o site no <b>Safari</b>.</li><li>Toque no botão <b>Compartilhar</b> (quadrado com seta).</li><li>Escolha <b>Adicionar à Tela de Início</b>.</li><li>Abra pelo ícone novo. Funciona até sem internet.</li></ol></div>
-      <div class="card"><h2>Como as contas fecham</h2><ul class="note" style="margin:0;padding-left:20px"><li><b>Previsto</b> não mexe no saldo. Só vira dinheiro de verdade quando você confirma.</li><li><b>Transferência</b> entre suas contas não conta como renda nem gasto.</li><li><b>Despesas fixas</b> geram previsões dos próximos meses sozinhas. Mudar o valor da fixa só vale daqui para frente; o que já foi pago não muda.</li><li><b>Cartão de crédito:</b> a compra é gasto no dia em que você faz, mas só a <b>fatura</b> tira dinheiro da conta. Pagar a fatura não conta como gasto de novo.</li><li><b>Dívidas:</b> as parcelas que faltam já aparecem nos meses certos. Ao pagar uma, o controle atualiza sozinho.</li><li>Marcar como pago <b>não cria outro lançamento</b>: o mesmo registro muda de previsto para pago.</li><li>“Livre após contas” = saldo de hoje − tudo que está previsto para pagar até o fim do mês (inclusive atrasadas).</li></ul></div>
+      <div class="card"><h2>Como as contas fecham</h2><ul class="note" style="margin:0;padding-left:20px"><li><b>Previsto</b> não mexe no saldo. Só vira dinheiro de verdade quando você confirma.</li><li><b>Transferência</b> entre suas contas não conta como renda nem gasto.</li><li><b>Despesas fixas</b> geram previsões dos próximos meses sozinhas. Mudar o valor da fixa só vale daqui para frente; o que já foi pago não muda.</li><li><b>Cartão de crédito:</b> a compra é gasto no dia em que você faz, mas só a <b>fatura</b> tira dinheiro da conta. Pagar a fatura não conta como gasto de novo.</li><li><b>Dívidas:</b> as parcelas que faltam já aparecem nos meses certos. Ao pagar uma, o controle atualiza sozinho.</li><li><b>Metas:</b> o dinheiro guardado continua nas suas contas; a meta só reserva. Guardar ou retirar não muda o saldo nem entra como gasto.</li><li><b>Digite rápido:</b> no formulário, escreva “gasolina 25”, “uber 18,50 ontem”, “tênis 300 em 3x nubank” ou “luz 120 vence dia 25” e toque em Preencher.</li><li>Marcar como pago <b>não cria outro lançamento</b>: o mesmo registro muda de previsto para pago.</li><li>“Livre após contas” = saldo de hoje − tudo que está previsto para pagar até o fim do mês (inclusive atrasadas).</li></ul></div>
       <div class="kv"><span class="muted">Versão</span><b>${VERSION}</b></div>
       <div class="kv"><span class="muted">Armazenamento protegido</span><b>${DB.persisted === true ? 'sim' : DB.persisted === false ? 'não garantido' : 'indisponível'}</b></div>`;
     sheet({ title: 'Como funciona', body, full: true });
@@ -1335,6 +1579,11 @@
     else if (a === 'm-rules') openRules();
     else if (a === 'm-cards') openCards();
     else if (a === 'm-debts') openDebts();
+    else if (a === 'm-goals') openGoals();
+    else if (a === 'm-reports') openReports();
+    else if (a === 'open-goal') openGoal(b.dataset.id);
+    else if (a === 'insights') openInsights();
+    else if (a === 'insight') goInsight(b.dataset.go, b.dataset.ref);
     else if (a === 'open-card') openCard(b.dataset.id);
     else if (a === 'm-accounts') openAccounts();
     else if (a === 'm-cats') openCategories();

@@ -23,6 +23,18 @@ Para restaurar (ou passar para outro celular): **Restaurar de um arquivo**.
 Substitua os arquivos no repositório. Seus dados não são afetados, pois ficam no celular.
 Se um arquivo mudar, troque também `VERSION` no começo do `sw.js` para o iPhone pegar a versão nova.
 
+## Novidades da versão 1.3 (Fase 4)
+
+- **Digite rápido**: no botão **+**, escreva numa linha e toque em **Preencher**. Exemplos: `gasolina 25`, `uber 18,50 ontem`, `salário 3500 recebi`, `tênis 300 em 3x nubank`, `luz 120 vence dia 25`. O app entende valor, data, entrada/saída, cartão, parcelas e categoria; você confere e toca em Salvar.
+- **Metas** (Mais → Metas): reserva, viagem, peça do carro… Com prazo, o app calcula quanto guardar por mês. O dinheiro guardado **continua nas suas contas** (a meta só reserva), então não muda o saldo nem entra como gasto.
+- **Avisos do assistente** na tela inicial: previsão de fechar o mês no vermelho, limite do cartão quase no fim, fatura prestes a fechar, categoria gastando acima da sua média, parcelas pesando na renda e metas do mês.
+- **Relatórios** (Mais → Relatórios): este mês, mês passado, 3 meses, 6 meses ou o ano, com comparação com o período anterior, categorias, forma de pagamento e maiores gastos.
+  - **PDF**: toque em *Salvar em PDF* e, na tela de impressão do iPhone, use Compartilhar → Salvar em Arquivos.
+  - **Excel (.xlsx)** com 3 abas (Resumo, Por mês, Movimentos) e **CSV**.
+- O backup agora também guarda as metas (backups antigos continuam funcionando).
+
+**Para atualizar:** no repositório do GitHub, substitua todos os arquivos pelos deste zip (mantenha a pasta icons). Feche e abra o app duas vezes no iPhone. Seus dados não são apagados. Faça um backup antes.
+
 ## Novidades da versão 1.2 (Fase 3)
 
 - **Cartões de crédito** (Mais → Cartões): cadastre limite, dia de fechamento e dia de vencimento.

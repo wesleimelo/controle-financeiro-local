@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const SCHEMA = 3;
+  const SCHEMA = 4;
   const APP_ID = 'financas-pessoais';
   const METHODS = ['Pix', 'Dinheiro', 'Débito', 'Boleto', 'Outro'];
   const ALL_METHODS = METHODS.concat(['Transferência', 'Crédito']);
@@ -128,6 +128,7 @@
       recurring: [],
       cards: [],
       debts: [],
+      goals: [],
       log: [],
       settings: { onboarded: false, lastBackupAt: null, lastAccountId: null, lastMethod: null },
     };
@@ -964,6 +965,377 @@
     return a;
   }
 
+  // ---------- metas (dinheiro reservado dentro das suas contas: não muda o saldo) ----------
+  const getGoal = (state, id) => (state.goals || []).find((g) => g.id === id);
+  const goalSaved = (g) => g.contributions.reduce((t, c) => t + c.amount, 0);
+  function cleanGoal(input) {
+    const name = String(input.name || '').trim().slice(0, 40);
+    if (!name) throw new FinError('Dê um nome para a meta.');
+    const target = input.target;
+    if (!Number.isInteger(target) || target <= 0) throw new FinError('Informe o valor da meta. Ex.: 5000');
+    if (target > MAX_AMOUNT) throw new FinError('Esse valor é alto demais. Confira se digitou certo.');
+    const deadline = input.deadline || null;
+    if (deadline && !isValidDate(deadline)) throw new FinError('Data inválida.');
+    const emoji = String(input.emoji || '').trim().slice(0, 4) || '🎯';
+    return { name, target, deadline, emoji, note: String(input.note || '').trim().slice(0, 300) };
+  }
+  function addGoal(state, input, now = nowISO()) {
+    if (!state.goals) state.goals = [];
+    const g = { id: uid('g_'), ...cleanGoal(input), contributions: [], archived: false, createdAt: now, updatedAt: now };
+    state.goals.push(g);
+    pushLog(state, now, 'goal', g.id, `Criou meta: ${g.name} · ${formatMoney(g.target)}`);
+    return g;
+  }
+  function updateGoal(state, id, input, now = nowISO()) {
+    const g = getGoal(state, id);
+    if (!g) throw new FinError('Meta não encontrada.');
+    Object.assign(g, cleanGoal(input), { archived: input.archived != null ? !!input.archived : g.archived, updatedAt: now });
+    pushLog(state, now, 'goal', g.id, `Alterou meta: ${g.name}`);
+    return g;
+  }
+  function deleteGoal(state, id, now = nowISO()) {
+    const i = (state.goals || []).findIndex((g) => g.id === id);
+    if (i < 0) throw new FinError('Meta não encontrada.');
+    const [g] = state.goals.splice(i, 1);
+    pushLog(state, now, 'goal', g.id, `Excluiu meta: ${g.name}`);
+    return g;
+  }
+  function restoreGoal(state, goal) {
+    if (!state.goals) state.goals = [];
+    if (!state.goals.some((g) => g.id === goal.id)) state.goals.push(goal);
+  }
+  function addContribution(state, goalId, input, now = nowISO()) {
+    const g = getGoal(state, goalId);
+    if (!g) throw new FinError('Meta não encontrada.');
+    const amount = input.amount;
+    if (!Number.isInteger(amount) || amount <= 0) throw new FinError('Informe um valor maior que zero.');
+    if (amount > MAX_AMOUNT) throw new FinError('Esse valor é alto demais. Confira se digitou certo.');
+    const date = input.date || todayStr();
+    if (!isValidDate(date)) throw new FinError('Data inválida.');
+    const saved = goalSaved(g);
+    if (input.withdraw && amount > saved) throw new FinError(`Você só tem ${formatMoney(saved)} guardado nessa meta.`);
+    const c = { id: uid('c_'), date, amount: input.withdraw ? -amount : amount, note: String(input.note || '').trim().slice(0, 120), createdAt: now };
+    g.contributions.push(c);
+    g.updatedAt = now;
+    pushLog(state, now, 'goal', g.id, `${input.withdraw ? 'Retirou' : 'Guardou'} ${formatMoney(amount)} · meta ${g.name}`);
+    return c;
+  }
+  function removeContribution(state, goalId, contributionId, now = nowISO()) {
+    const g = getGoal(state, goalId);
+    if (!g) throw new FinError('Meta não encontrada.');
+    const i = g.contributions.findIndex((c) => c.id === contributionId);
+    if (i < 0) throw new FinError('Movimento da meta não encontrado.');
+    const c = g.contributions[i];
+    if (goalSaved(g) - c.amount < 0) throw new FinError('Não dá para apagar esse aporte: as retiradas feitas depois dele deixariam a meta negativa. Apague a retirada primeiro.');
+    g.contributions.splice(i, 1);
+    g.updatedAt = now;
+    return c;
+  }
+  function restoreContribution(state, goalId, c) {
+    const g = getGoal(state, goalId);
+    if (g && !g.contributions.some((x) => x.id === c.id)) g.contributions.push(c);
+  }
+  const ymIndex = (ym) => { const [y, m] = ym.split('-').map(Number); return y * 12 + m - 1; };
+  function goalStats(state, id, today = todayStr()) {
+    const g = getGoal(state, id);
+    if (!g) throw new FinError('Meta não encontrada.');
+    const saved = goalSaved(g), remaining = Math.max(0, g.target - saved), done = saved >= g.target;
+    const cur = ymOf(today);
+    const savedThisMonth = g.contributions.filter((c) => c.amount > 0 && ymOf(c.date) === cur).reduce((t, c) => t + c.amount, 0);
+    let monthsLeft = null, perMonth = null, needThisMonth = null, status = done ? 'done' : 'free';
+    if (g.deadline && !done) {
+      if (g.deadline < today) { status = 'late'; monthsLeft = 0; perMonth = remaining; needThisMonth = remaining; }
+      else {
+        monthsLeft = ymIndex(ymOf(g.deadline)) - ymIndex(cur) + 1;
+        perMonth = Math.ceil(remaining / monthsLeft);
+        needThisMonth = Math.max(0, perMonth - savedThisMonth);
+        status = 'ok';
+      }
+    }
+    const sorted = g.contributions.slice().sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
+    return {
+      goal: g, saved, remaining, progress: Math.min(1, saved / g.target), done, status, monthsLeft, perMonth, savedThisMonth, needThisMonth,
+      contributions: sorted, lastDate: sorted.length ? sorted[0].date : null,
+    };
+  }
+  const goalsTotals = (state) => (state.goals || []).filter((g) => !g.archived).reduce((t, g) => ({ saved: t.saved + goalSaved(g), target: t.target + g.target, count: t.count + 1 }), { saved: 0, target: 0, count: 0 });
+
+  // ---------- assistente: avisos úteis (os de contas vencidas/a vencer já têm aviso próprio na tela inicial) ----------
+  function insights(state, today = todayStr()) {
+    const out = [], ym = ymOf(today), day = Number(today.slice(8, 10));
+    const push = (level, icon, title, text, go, ref) => out.push({ id: `${go}:${title}`, level, icon, title, text, go, ref: ref || null });
+    const sum = monthSummary(state, ym, today);
+
+    if (sum.projected < 0) push('bad', '🚨', 'Previsão de fechar o mês no vermelho', `Com o que está previsto, seu saldo no fim do mês fica em ${formatMoney(sum.projected)}. Veja o que dá para adiar ou cortar.`, 'plan');
+    else if (sum.canSpend < 0) push('warn', '⚠️', 'Contas maiores que o saldo de hoje', `Faltam ${formatMoney(-sum.canSpend)} para cobrir tudo o que vence neste mês. As entradas previstas ainda cobrem, mas fique de olho.`, 'plan');
+
+    for (const c of activeCards(state)) {
+      const x = cardSummary(state, c.id, today);
+      if (x.usedPct >= 0.8) push(x.usedPct >= 1 ? 'bad' : 'warn', '💳', `Limite do ${c.name} quase no fim`, `Você usou ${Math.round(x.usedPct * 100)}% do limite. Disponível: ${formatMoney(x.available)}.`, 'card', c.id);
+      const cur = x.current;
+      if (cur && cur.status === 'open' && cur.total > 0) {
+        const d = daysBetween(today, cur.closingDate);
+        if (d >= 0 && d <= 3) push('info', '📅', `Fatura do ${c.name} fecha ${d === 0 ? 'hoje' : d === 1 ? 'amanhã' : 'em ' + d + ' dias'}`, `Está em ${formatMoney(cur.total)}. Compras feitas depois do fechamento vão para a fatura seguinte.`, 'card', c.id);
+      }
+    }
+
+    if (day >= 7) {
+      const prev = [1, 2, 3].map((i) => byCategory(state, addMonthsYM(ym, -i), 'out'));
+      if (prev.filter((p) => p.length).length >= 2) {
+        const avg = new Map();
+        for (const p of prev) for (const r of p) avg.set(r.categoryId, (avg.get(r.categoryId) || 0) + r.amount / 3);
+        const rows = [];
+        for (const r of byCategory(state, ym, 'out')) {
+          const a = avg.get(r.categoryId) || 0;
+          if (a > 0 && r.amount >= a * 1.3 && r.amount - a >= 5000) rows.push({ r, a });
+        }
+        rows.sort((x, y) => (y.r.amount - y.a) - (x.r.amount - x.a));
+        for (const { r, a } of rows.slice(0, 2)) push('warn', r.emoji, `${r.name} acima da sua média`, `${formatMoney(r.amount)} neste mês, ${Math.round((r.amount / a - 1) * 100)}% a mais que a média dos últimos 3 meses (${formatMoney(Math.round(a))}).`, 'reports');
+      }
+    }
+
+    const commit = live(state).filter((m) => m.type === 'out' && (m.debtId || m.cardPayment) && ymOf(m.date) === ym).reduce((t, m) => t + m.amount, 0);
+    const income = sum.received + sum.toReceive;
+    if (income > 0 && commit / income >= 0.4) push('warn', '🧾', 'Parcelas e faturas pesando', `Dívidas e faturas deste mês somam ${formatMoney(commit)}, ${Math.round((commit / income) * 100)}% da sua renda do mês.`, 'debts');
+
+    for (const g of state.goals || []) {
+      if (g.archived) continue;
+      const s = goalStats(state, g.id, today);
+      if (s.done) { if (s.lastDate && daysBetween(s.lastDate, today) <= 7) push('good', '🏆', `Meta “${g.name}” alcançada!`, `Você juntou ${formatMoney(s.saved)}. Parabéns!`, 'goals', g.id); }
+      else if (s.status === 'late') push('warn', g.emoji, `Meta “${g.name}” passou do prazo`, `Faltam ${formatMoney(s.remaining)}. Ajuste o prazo ou continue guardando.`, 'goals', g.id);
+      else if (s.status === 'ok' && s.needThisMonth > 0) push('info', g.emoji, `Meta “${g.name}”`, `Guarde ${formatMoney(s.needThisMonth)} neste mês para chegar a tempo (${formatMoney(s.perMonth)} por mês).`, 'goals', g.id);
+    }
+    const order = { bad: 0, warn: 1, info: 2, good: 3 };
+    return out.sort((a, b) => order[a.level] - order[b.level]);
+  }
+
+  // ---------- lançar por texto: "gasolina 25 ontem", "tênis 300 em 3x nubank", "luz 120 vence dia 25" ----------
+  const Q_INCOME = ['recebi', 'recebido', 'recebimento', 'ganhei', 'entrada', 'salario', 'freela', 'freelance', 'bico', 'rendimento', 'reembolso'];
+  const Q_INCOME_DROP = ['recebi', 'recebido', 'recebimento', 'ganhei', 'entrada'];
+  const Q_OUT_DROP = ['gastei', 'paguei', 'comprei', 'saida', 'despesa'];
+  const Q_PLANNED = ['vence', 'vencimento', 'vencendo', 'previsto', 'prevista', 'agendar', 'agendado', 'pagar', 'receber'];
+  const Q_FILLER = ['de', 'do', 'da', 'no', 'na', 'em', 'com', 'pra', 'para', 'por', 'reais', 'real', 'r$', 'um', 'uma', 'o', 'a', 'foi', 'e', 'dia', '+'];
+
+  function parseQuick(state, text, today = todayStr()) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return { ok: false, reason: 'Digite algo como “gasolina 25”.' };
+    const toks = raw.split(' ');
+    const nt = toks.map((t) => norm(t).replace(/[;!?]+$/, '').replace(/[.,]+$/, ''));
+    const used = nt.map(() => false);
+    const notes = [];
+    const take = (i) => { used[i] = true; };
+    const has = (w) => nt.some((t, i) => !used[i] && t === w);
+    const eatWord = (w) => { let f = false; nt.forEach((t, i) => { if (!used[i] && t === w) { used[i] = true; f = true; } }); return f; };
+
+    // parcelas
+    let installments = 1;
+    nt.forEach((t, i) => {
+      let m = /^(\d{1,2})x$/.exec(t);
+      if (m && !used[i]) { installments = Math.max(1, Math.min(48, Number(m[1]))); take(i); return; }
+      m = /^(\d{1,2})$/.exec(t);
+      if (m && !used[i] && ['vezes', 'vez', 'parcelas', 'parcela'].includes(nt[i + 1])) { installments = Math.max(1, Math.min(48, Number(m[1]))); take(i); take(i + 1); }
+    });
+
+    // data
+    let date = today, explicitDate = false;
+    const setDate = (d) => { date = d; explicitDate = true; };
+    nt.forEach((t, i) => {
+      if (used[i]) return;
+      if (t === 'hoje') { setDate(today); take(i); }
+      else if (t === 'ontem') { setDate(addDays(today, -1)); take(i); }
+      else if (t === 'anteontem') { setDate(addDays(today, -2)); take(i); }
+      else if (t === 'amanha') { setDate(addDays(today, 1)); take(i); }
+      else if (t === 'dia' && /^\d{1,2}$/.test(nt[i + 1] || '') && !used[i + 1]) {
+        const dd = Number(nt[i + 1]);
+        if (dd >= 1 && dd <= 31) { setDate(dateInMonth(ymOf(today), dd)); take(i); take(i + 1); }
+      } else {
+        const m = /^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/.exec(t);
+        if (m) {
+          let y = m[3] ? Number(m[3]) : Number(today.slice(0, 4));
+          if (y < 100) y += 2000;
+          const cand = `${y}-${pad(Number(m[2]))}-${pad(Number(m[1]))}`;
+          if (isValidDate(cand)) { setDate(cand); take(i); }
+        }
+      }
+    });
+
+    // valor
+    const cands = [];
+    nt.forEach((t, i) => {
+      if (used[i]) return;
+      const m = /^(?:r\$)?(\d[\d.,]*)(k)?$/.exec(t);
+      if (m) cands.push({ i, num: m[1], k: !!m[2], rs: t.startsWith('r$') || nt[i - 1] === 'r$', dec: /[.,]\d{1,2}$/.test(m[1]) });
+    });
+    if (!cands.length) return { ok: false, reason: 'Não achei o valor. Ex.: “gasolina 25” ou “mercado 87,90”.' };
+    const pick = cands.find((c) => c.rs) || cands.find((c) => c.dec) || cands[cands.length - 1];
+    let amount = parseMoney(pick.num);
+    if (amount != null && pick.k) amount *= 1000;
+    if (!Number.isInteger(amount) || amount <= 0 || amount > MAX_AMOUNT) return { ok: false, reason: 'Não entendi o valor. Ex.: 25 ou 87,90.' };
+    take(pick.i);
+
+    // tipo
+    let isIncome = false;
+    nt.forEach((t, i) => { if (!used[i] && Q_INCOME.includes(t)) isIncome = true; });
+    if (nt[0] === '+') isIncome = true;
+    Q_INCOME_DROP.forEach(eatWord); Q_OUT_DROP.forEach(eatWord);
+    const wantsPlanned = nt.some((t, i) => !used[i] && Q_PLANNED.includes(t));
+    Q_PLANNED.forEach(eatWord);
+
+    // cartão, conta e forma de pagamento
+    const findSeq = (name) => {
+      const w = norm(name).split(' ');
+      for (let i = 0; i + w.length <= nt.length; i++) if (w.every((x, k) => !used[i + k] && nt[i + k] === x)) return i;
+      return -1;
+    };
+    const cards = activeCards(state);
+    let cardId = null;
+    for (const c of cards) { const i = findSeq(c.name); if (i > -1) { cardId = c.id; norm(c.name).split(' ').forEach((_, k) => take(i + k)); break; } }
+    const debitWord = has('debito');
+    let isCard = installments > 1 || !!cardId;
+    if (has('credito')) { isCard = true; eatWord('credito'); }
+    if (has('cartao')) { if (!debitWord) isCard = true; eatWord('cartao'); }
+    if (isIncome) isCard = false;
+    let type = isIncome ? 'in' : 'out';
+    if (isCard) {
+      if (!cards.length) { notes.push('Você ainda não cadastrou um cartão. Lançado como saída comum.'); isCard = false; installments = 1; }
+      else { type = 'card'; if (!cardId) cardId = cards[0].id; }
+    }
+    let accountId = null;
+    for (const a of activeAccounts(state)) { const i = findSeq(a.name); if (i > -1) { accountId = a.id; norm(a.name).split(' ').forEach((_, k) => take(i + k)); break; } }
+    let method = null;
+    for (const mth of ['Pix', 'Dinheiro', 'Débito', 'Boleto']) if (has(norm(mth))) { method = mth; eatWord(norm(mth)); break; }
+    if (method === 'Dinheiro' && !accountId) { const cash = activeAccounts(state).find((a) => a.type === 'dinheiro'); if (cash) accountId = cash.id; }
+
+    // situação
+    let status = 'done';
+    if (type !== 'card' && (wantsPlanned || date > today)) status = 'planned';
+    if (type === 'card' && date > today) { date = today; notes.push('Compra no cartão não pode ser futura; usei a data de hoje.'); }
+
+    const desc = toks.filter((_, i) => !used[i] && !Q_FILLER.includes(nt[i]) && nt[i] !== '').join(' ').slice(0, 80);
+    const descFinal = desc ? desc.charAt(0).toUpperCase() + desc.slice(1) : '';
+    const categoryId = descFinal ? suggestCategory(state, descFinal, type === 'card' ? 'out' : type) : null;
+    return { ok: true, type, amount, desc: descFinal, categoryId, date, explicitDate, status, installments, cardId: type === 'card' ? cardId : null, accountId, method, notes };
+  }
+
+  // ---------- relatórios ----------
+  function periodTotals(state, fromYm, toYm) {
+    const start = `${fromYm}-01`, end = lastDayOfMonth(toYm);
+    const months = new Map();
+    for (let ym = fromYm; ym <= toYm; ym = addMonthsYM(ym, 1)) months.set(ym, { ym, in: 0, out: 0 });
+    const cat = new Map(), inc = new Map(), meth = new Map(), outs = [];
+    let received = 0, spent = 0, cardSpent = 0;
+    for (const m of live(state)) {
+      if (m.status !== 'done' || m.type === 'transfer' || m.cardPayment || m.date < start || m.date > end) continue;
+      const row = months.get(ymOf(m.date));
+      if (m.type === 'in') { received += m.amount; row.in += m.amount; inc.set(m.categoryId, (inc.get(m.categoryId) || 0) + m.amount); continue; }
+      spent += m.amount; row.out += m.amount;
+      if (m.type === 'card') cardSpent += m.amount;
+      cat.set(m.categoryId, (cat.get(m.categoryId) || 0) + m.amount);
+      const k = m.type === 'card' ? 'Crédito' : m.method;
+      meth.set(k, (meth.get(k) || 0) + m.amount);
+      outs.push(m);
+    }
+    return { received, spent, cardSpent, months: [...months.values()], cat, inc, meth, outs };
+  }
+  function reportData(state, fromYm, toYm) {
+    if (!isYM(fromYm) || !isYM(toYm) || toYm < fromYm) throw new FinError('Período inválido.');
+    const n = ymIndex(toYm) - ymIndex(fromYm) + 1;
+    if (n > 36) throw new FinError('Escolha no máximo 36 meses.');
+    const t = periodTotals(state, fromYm, toYm);
+    const prev = periodTotals(state, addMonthsYM(fromYm, -n), addMonthsYM(fromYm, -1));
+    const rows = (map, total) => [...map.entries()].map(([id, amount]) => {
+      const c = getCategory(state, id) || getCategory(state, 'cat-outros');
+      return { categoryId: id, name: c.name, emoji: c.emoji, amount, pct: total ? amount / total : 0 };
+    }).sort((a, b) => b.amount - a.amount);
+    const top = t.outs.slice().sort((a, b) => b.amount - a.amount).slice(0, 8);
+    return {
+      fromYm, toYm, monthsCount: n, received: t.received, spent: t.spent, cardSpent: t.cardSpent, net: t.received - t.spent,
+      avgSpent: Math.round(t.spent / n), avgReceived: Math.round(t.received / n),
+      months: t.months, categories: rows(t.cat, t.spent), incomeCategories: rows(t.inc, t.received),
+      methods: [...t.meth.entries()].map(([name, amount]) => ({ name, amount, pct: t.spent ? amount / t.spent : 0 })).sort((a, b) => b.amount - a.amount),
+      top, prevSpent: prev.spent, prevReceived: prev.received,
+      spentDelta: prev.spent > 0 ? (t.spent - prev.spent) / prev.spent : null,
+    };
+  }
+
+  // planilha (.xlsx) montada na mão, sem biblioteca: funciona offline no celular
+  const xmlEsc = (s) => String(s == null ? '' : s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const colName = (i) => { let s = ''; for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
+  let crcTable = null;
+  function crc32(bytes) {
+    if (!crcTable) { crcTable = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c >>> 0; } }
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function zipStore(files) {
+    const enc = new TextEncoder(), parts = [], central = [];
+    let offset = 0;
+    const u16 = (v) => [v & 255, (v >>> 8) & 255], u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    for (const f of files) {
+      const name = enc.encode(f.name), data = typeof f.data === 'string' ? enc.encode(f.data) : f.data, crc = crc32(data);
+      const local = Uint8Array.from([...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...name]);
+      parts.push(local, data);
+      central.push(Uint8Array.from([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset), ...name]));
+      offset += local.length + data.length;
+    }
+    const csize = central.reduce((t, c) => t + c.length, 0);
+    const end = Uint8Array.from([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(csize), ...u32(offset), ...u16(0)]);
+    const all = [...parts, ...central, end], out = new Uint8Array(all.reduce((t, p) => t + p.length, 0));
+    let o = 0; for (const p of all) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  // sheets: [{ name, widths?: [n], rows: [[cell]] }]; cell = texto | número | { n, f:'money'|'pct' } | { s, b:true }
+  function buildXlsx(sheets) {
+    const cell = (v, r, c) => {
+      const ref = colName(c) + (r + 1);
+      if (v == null || v === '') return '';
+      if (typeof v === 'number') return `<c r="${ref}"><v>${v}</v></c>`;
+      if (typeof v === 'object' && v.n != null) return `<c r="${ref}" s="${v.f === 'pct' ? 4 : v.b ? 3 : 2}"><v>${v.n}</v></c>`;
+      const txt = typeof v === 'object' ? v.s : v;
+      return `<c r="${ref}" t="inlineStr"${typeof v === 'object' && v.b ? ' s="1"' : ''}><is><t xml:space="preserve">${xmlEsc(txt)}</t></is></c>`;
+    };
+    const names = sheets.map((s, i) => xmlEsc(String(s.name).replace(/[\[\]:*?\/\\]/g, ' ').trim().slice(0, 31) || 'Planilha' + (i + 1)));
+    const files = [
+      { name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` },
+      { name: '_rels/.rels', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' },
+      { name: 'xl/workbook.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${names.map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>` },
+      { name: 'xl/_rels/workbook.xml.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+      { name: 'xl/styles.xml', data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;R$&quot;\\ #,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>' },
+    ];
+    sheets.forEach((s, i) => {
+      const cols = s.widths ? `<cols>${s.widths.map((w, k) => `<col min="${k + 1}" max="${k + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>` : '';
+      const rows = s.rows.map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => cell(v, ri, ci)).join('')}</row>`).join('');
+      files.push({ name: `xl/worksheets/sheet${i + 1}.xml`, data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${cols}<sheetData>${rows}</sheetData></worksheet>` });
+    });
+    return zipStore(files);
+  }
+  const reais = (c) => Math.round(c) / 100;
+  function exportSheets(state, fromYm, toYm) {
+    const r = reportData(state, fromYm, toYm);
+    const label = (ym) => cap(monthLabel(ym));
+    const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+    const b = (s) => ({ s, b: true }), money = (c) => ({ n: reais(c), f: 'money' });
+    const resumo = [
+      [b('Meu Dinheiro · Relatório')], ['Período', fromYm === toYm ? label(fromYm) : `${label(fromYm)} a ${label(toYm)}`], [],
+      [b('Recebido'), money(r.received)], [b('Gasto'), money(r.spent)], [b('Sobrou / faltou'), money(r.net)],
+      ['Média de gasto por mês', money(r.avgSpent)], ['Gasto no cartão de crédito (já incluso no gasto)', money(r.cardSpent)], [],
+      [b('Gastos por categoria'), b('Valor'), b('% do gasto')],
+      ...r.categories.map((c) => [`${c.name}`, money(c.amount), { n: c.pct, f: 'pct' }]), [],
+      [b('Entradas por categoria'), b('Valor'), b('% do recebido')],
+      ...r.incomeCategories.map((c) => [`${c.name}`, money(c.amount), { n: c.pct, f: 'pct' }]),
+    ];
+    const meses = [[b('Mês'), b('Entradas'), b('Saídas'), b('Saldo do mês')], ...r.months.map((m) => [label(m.ym), money(m.in), money(m.out), money(m.in - m.out)])];
+    const cats = new Map(state.categories.map((c) => [c.id, c.name])), accs = new Map(state.accounts.map((a) => [a.id, a.name])), cds = new Map((state.cards || []).map((c) => [c.id, c.name]));
+    const mv = live(state).filter((m) => m.date >= `${fromYm}-01` && m.date <= lastDayOfMonth(toYm)).sort((a, b2) => a.date.localeCompare(b2.date));
+    const movs = [[b('Data'), b('Tipo'), b('Descrição'), b('Categoria'), b('Valor'), b('Conta / cartão'), b('Forma'), b('Situação'), b('Observações')],
+      ...mv.map((m) => [m.date.split('-').reverse().join('/'), TYPE_LABEL[m.type], m.desc, m.type === 'transfer' ? '' : cats.get(m.categoryId) || 'Outros', money(m.amount),
+        m.type === 'card' ? 'Cartão ' + (cds.get(m.cardId) || '') : accs.get(m.accountId) || '', m.method,
+        m.type === 'card' ? 'Compra no cartão' : m.status === 'planned' ? 'Previsto' : m.type === 'in' ? 'Recebido' : m.type === 'out' ? (m.cardPayment ? 'Fatura paga' : 'Pago') : 'Concluída', m.note])];
+    return [{ name: 'Resumo', widths: [44, 18, 14], rows: resumo }, { name: 'Por mês', widths: [22, 16, 16, 16], rows: meses },
+      { name: 'Movimentos', widths: [12, 14, 34, 18, 16, 24, 14, 18, 30], rows: movs }];
+  }
+
   // ---------- exportação e backup ----------
   function csvCell(v) {
     let s = String(v == null ? '' : v);
@@ -1039,6 +1411,22 @@
       if (!catIds.has(x.categoryId)) x.categoryId = 'cat-outros';
       x.creditor = String(x.creditor || ''); x.method = METHODS.includes(x.method) ? x.method : 'Pix';
     });
+    const goals = Array.isArray(d.goals) ? d.goals : [];
+    const goalIds = new Set();
+    goals.forEach((g, i) => {
+      const bad = (why) => new FinError(`Meta ${i + 1} do backup está inválida (${why}).`);
+      if (!g || typeof g.id !== 'string' || goalIds.has(g.id) || !g.name) throw bad('nome ou id');
+      goalIds.add(g.id);
+      if (!Number.isInteger(g.target) || g.target <= 0) throw bad('valor');
+      if (g.deadline && !isValidDate(g.deadline)) throw bad('prazo');
+      g.deadline = g.deadline || null; g.emoji = String(g.emoji || '🎯'); g.note = String(g.note || ''); g.archived = !!g.archived;
+      if (!Array.isArray(g.contributions)) g.contributions = [];
+      const cids = new Set();
+      g.contributions.forEach((c) => {
+        if (!c || typeof c.id !== 'string' || cids.has(c.id) || !Number.isInteger(c.amount) || c.amount === 0 || !isValidDate(c.date)) throw bad('aportes');
+        cids.add(c.id); c.note = String(c.note || '');
+      });
+    });
     const rules = Array.isArray(d.recurring) ? d.recurring : [];
     const ruleIds = new Set();
     rules.forEach((r, i) => {
@@ -1079,7 +1467,7 @@
     });
     const st = {
       app: APP_ID, schema: SCHEMA, createdAt: d.createdAt || nowISO(),
-      accounts: d.accounts, categories: d.categories, movements: d.movements, recurring: rules, cards, debts,
+      accounts: d.accounts, categories: d.categories, movements: d.movements, recurring: rules, cards, debts, goals,
       log: Array.isArray(d.log) ? d.log.slice(-LOG_LIMIT) : [],
       settings: { onboarded: true, lastBackupAt: null, lastAccountId: null, lastMethod: null, ...(d.settings || {}) },
     };
@@ -1100,6 +1488,8 @@
     addCardPurchase, purchaseMovements, updatePurchase, deletePurchase, restorePurchase,
     getDebt, addDebt, updateDebt, deleteDebt, debtStats, committedInstallments,
     getRule, addRule, updateRule, setRuleActive, deleteRule, generateRecurring, recurringTotals, planMonth, dateInMonth,
+    getGoal, addGoal, updateGoal, deleteGoal, restoreGoal, addContribution, removeContribution, restoreContribution, goalStats, goalsTotals,
+    insights, parseQuick, reportData, buildXlsx, exportSheets, crc32,
     toCSV, exportBackup, validateBackup, describe,
   };
 });

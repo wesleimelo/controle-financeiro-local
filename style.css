@@ -249,3 +249,25 @@ button.cardbtn:active { background: var(--card2); }
 .pill.warn, .row .pill.warn { background: rgba(251, 191, 36, .16); color: var(--amber); }
 .pill.info, .row .pill.info { background: rgba(79, 140, 255, .18); color: var(--blue); }
 .row .btn.sm { padding: 7px 11px; font-size: 13px; }
+
+/* Fase 4: metas, relatórios, avisos, digitar rápido */
+.alert.good { border-color: rgba(52, 211, 153, .4); background: rgba(52, 211, 153, .08); }
+.quick { display: flex; gap: 8px; margin-bottom: 12px; }
+.quick .inp { flex: 1; min-width: 0; }
+.quick .btn { flex: 0 0 auto; }
+.btn[disabled] { opacity: .45; pointer-events: none; }
+#print-root { display: none; }
+@media print {
+  @page { margin: 14mm; }
+  html, body { background: #fff !important; }
+  body > *:not(#print-root) { display: none !important; }
+  #print-root { display: block !important; color: #111; background: #fff; font: 13px/1.45 -apple-system, Helvetica, Arial, sans-serif; }
+  #print-root h1 { font-size: 22px; margin: 0 0 2px; }
+  #print-root h2 { font-size: 15px; margin: 18px 0 6px; border-bottom: 1px solid #ccc; padding-bottom: 3px; }
+  #print-root .sub { color: #555; margin: 0 0 10px; }
+  #print-root table { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
+  #print-root th, #print-root td { text-align: left; padding: 5px 6px; border-bottom: 1px solid #e2e2e2; }
+  #print-root .n { text-align: right; white-space: nowrap; }
+  #print-root .kpi td { border: 1px solid #ddd; padding: 8px 10px; }
+  #print-root .kpi b { display: block; font-size: 16px; }
+}
